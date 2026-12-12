@@ -144,21 +144,37 @@ class Layout(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build.finalize_layout(self.root, self.labels, "arm64")
 
+    def layer_file(self, path, body=b""):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:gz") as layer:
+            file = tarfile.TarInfo(path)
+            file.mode = 0o555
+            file.size = len(body)
+            layer.addfile(file, io.BytesIO(body))
+        return self.blob(build.LAYER, data.getvalue())
+
+    def executable(self, machine):
+        header = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
+        return self.layer_file("usr/local/bin/connector", header)
+
+    def check_layers(self, arch, *layers):
+        descriptor = self.blob(build.MANIFEST, build.compact({"layers": layers}))
+        build.check_binary(self.root, dict(descriptor, platform={"architecture": arch}))
+
     def test_linux_machine_types(self):
         for arch, machine in [("arm64", 183), ("amd64", 62)]:
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode="w:gz") as layer:
-                binary = tarfile.TarInfo("usr/local/bin/connector")
-                binary.mode = 0o555
-                binary.size = 20
-                header = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
-                layer.addfile(binary, io.BytesIO(header))
-            layer = self.blob(build.LAYER, data.getvalue())
-            descriptor = self.blob(build.MANIFEST, build.compact({"layers": [layer]}))
-            build.check_binary(self.root, dict(descriptor, platform={"architecture": arch}))
-            other = "arm64" if arch == "amd64" else "amd64"
+            self.check_layers(arch, self.executable(machine))
             with self.assertRaisesRegex(ValueError, "ELF architecture"):
-                build.check_binary(self.root, dict(descriptor, platform={"architecture": other}))
+                self.check_layers(arch, self.executable(machine), self.executable(245))
+
+    def test_paimon_license_follows_binary(self):
+        license = self.layer_file("usr/share/licenses/openssl/LICENSE.txt", b"license")
+        for arch, machine in [("arm64", 183), ("amd64", 62)]:
+            self.check_layers(arch, self.executable(machine), license)
+        with self.assertRaisesRegex(ValueError, "Missing connector"):
+            self.check_layers("amd64", license)
+        with self.assertRaisesRegex(ValueError, "whiteout"):
+            self.check_layers("amd64", self.executable(62), self.layer_file("usr/local/bin/.wh.connector"))
 
 
 class Handoff(unittest.TestCase):
