@@ -31,7 +31,7 @@ INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
-PLATFORM = {"architecture": "arm64", "os": "linux"}
+ARCHES = ("amd64", "arm64")
 REGISTRY = "ar.prokrust.io/prokrust/"
 FILES = {"descriptor.json", "connection-v1.json", "selector-v1.json"}
 
@@ -62,18 +62,19 @@ def validate(slug, source, version):
     require(slug in PROVIDERS, "Unknown provider")
     require(SHA.fullmatch(source) and source != "0" * 40, "Use a full lowercase Git commit SHA")
     require(
-        VERSION.fullmatch(version) and len(version + "-arm64-symbols") <= 128,
+        VERSION.fullmatch(version) and all(len(f"{version}-{arch}-symbols") <= 128 for arch in ARCHES),
         "Expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rc.N with positive major and RC number",
     )
 
 
-def build_layout(src, destination, version, labels, arm64=None):
-    target = "debug-symbols" if arm64 else "runtime"
-    if arm64:
+def build_layout(src, destination, version, labels, arch, runtime=None):
+    require(arch in ARCHES, "Unsupported platform")
+    target = "debug-symbols" if runtime else "runtime"
+    if runtime:
         labels = {
             **labels,
             "io.prokrust.artifact.kind": "debug-symbols",
-            "io.prokrust.runtime.digest": arm64,
+            "io.prokrust.runtime.digest": runtime,
         }
     epoch = run("git", "show", "-s", "--format=%ct", "HEAD", cwd=src)
     require(epoch.isdecimal(), "Missing source date")
@@ -84,7 +85,7 @@ def build_layout(src, destination, version, labels, arm64=None):
             "buildx",
             "build",
             "--platform",
-            "linux/arm64",
+            f"linux/{arch}",
             "--target",
             target,
             "--build-arg",
@@ -101,10 +102,10 @@ def build_layout(src, destination, version, labels, arm64=None):
         cwd=src,
         check=True,
     )
-    return finalize_layout(destination, labels)
+    return finalize_layout(destination, labels, arch)
 
 
-def finalize_layout(directory, labels):
+def finalize_layout(directory, labels, arch):
     """Keep exactly one platform and only the blobs reachable from that manifest."""
 
     def read(descriptor, media_type):
@@ -135,7 +136,8 @@ def finalize_layout(directory, labels):
     raw = json.loads(index.read_bytes())
     require(raw["schemaVersion"] == 2 and raw["mediaType"] == INDEX, "Expected an OCI image index")
     (leaf,) = raw["manifests"]
-    require(leaf["platform"] == PLATFORM, "Expected Linux ARM64")
+    platform = {"architecture": arch, "os": "linux"}
+    require(arch in ARCHES and leaf["platform"] == platform, f"Expected Linux {arch}")
     manifest = read(leaf, MANIFEST)
     require(
         manifest["schemaVersion"] == 2 and manifest["mediaType"] == MANIFEST and manifest["layers"],
@@ -143,7 +145,7 @@ def finalize_layout(directory, labels):
     )
     config = read(manifest["config"], CONFIG)
     require(
-        all(config[k] == v for k, v in PLATFORM.items())
+        all(config[k] == v for k, v in platform.items())
         and all(config["config"]["Labels"].get(k) == v for k, v in labels.items()),
         "Unexpected image identity",
     )
@@ -157,7 +159,36 @@ def finalize_layout(directory, labels):
     # Drop transient exporter annotations before computing the published index digest.
     entry = {key: leaf[key] for key in ("mediaType", "digest", "size", "platform")}
     index.write_bytes(compact({"schemaVersion": 2, "mediaType": INDEX, "manifests": [entry]}))
-    return leaf["digest"]
+    return entry
+
+
+def check_binary(directory, entry):
+    """Verify the machine type of the actual executable in the final COPY layer."""
+    blobs = directory / "blobs/sha256"
+    manifest = json.loads((blobs / entry["digest"][7:]).read_bytes())
+    layer = blobs / manifest["layers"][-1]["digest"][7:]
+    with tarfile.open(layer, "r:gz") as archive:
+        binary = archive.getmember("usr/local/bin/connector")
+        require(binary.isfile() and binary.mode & 0o111, "Missing connector executable")
+        header = archive.extractfile(binary).read(20)
+    machine = {"amd64": 62, "arm64": 183}[entry["platform"]["architecture"]]
+    require(len(header) == 20 and header[:6] == b"\x7fELF\x02\x01"
+            and int.from_bytes(header[18:20], "little") == machine, "Wrong connector ELF architecture")
+
+
+def image_index(platforms):
+    """Use stable platform order regardless of which runner finished first."""
+    require(set(platforms) == set(ARCHES), "Expected both Linux platforms")
+    manifests = []
+    for arch in ARCHES:
+        item = platforms[arch]
+        require(set(item) == {"digest", "size", "symbolsDigest"}
+                and all(re.fullmatch("sha256:[0-9a-f]{64}", item[k]) for k in ("digest", "symbolsDigest"))
+                and type(item["size"]) is int and item["size"] > 0, "Invalid platform descriptor")
+        manifests.append({"mediaType": MANIFEST, "platform": {"architecture": arch, "os": "linux"},
+                          "digest": item["digest"], "size": item["size"]})
+    require(len({m["digest"] for m in manifests}) == len(ARCHES), "Duplicate platform manifest")
+    return compact({"schemaVersion": 2, "mediaType": INDEX, "manifests": manifests})
 
 
 def sdk_pin(src):
@@ -345,7 +376,7 @@ def checkout(slug, source, target):
     return repo
 
 
-def build(slug, source, version, destination):
+def build(slug, source, version, destination, arch=None, platforms=None):
     validate(slug, source, version)
     out = destination.resolve()
     name = "connector-" + slug
@@ -359,29 +390,33 @@ def build(slug, source, version, destination):
             "org.opencontainers.image.revision": source,
             "org.opencontainers.image.version": version,
         }
-        arm64 = build_layout(src, out / "runtime", version, labels)
-        symbols = build_layout(src, out / "symbols", version, labels, arm64)
-        image = REGISTRY + name + "@" + digest(out / "runtime/index.json")
-        descriptor_digest = prepare_chart(src, out, slug, version, image)
+        if arch:
+            runtime = build_layout(src, out / "runtime", version, labels, arch)
+            check_binary(out / "runtime", runtime)
+            symbols = build_layout(src, out / "symbols", version, labels, arch, runtime["digest"])
+            receipt = {"digest": runtime["digest"], "size": runtime["size"], "symbolsDigest": symbols["digest"]}
+        else:
+            index = image_index(platforms)
+            image = REGISTRY + name + "@sha256:" + hashlib.sha256(index).hexdigest()
+            receipt = {
+                "schemaVersion": 2,
+                "name": name,
+                "repository": repo,
+                "sourceCommit": source,
+                "version": version,
+                "sdkCommit": sdk,
+                "image": image,
+                "platforms": platforms,
+                "descriptorDigest": prepare_chart(src, out, slug, version, image),
+                "cargoLockSha256": hex_sha(src / "Cargo.lock"),
+                "rustToolchainSha256": hex_sha(src / "rust-toolchain.toml"),
+            }
+            (out / "release.json").write_bytes(compact(receipt) + b"\n")
         require(not run("git", "status", "--porcelain", cwd=src), "Provider changed during build")
         require(
             public_api(name + "/branches/main")["commit"]["sha"] == source, "Provider advanced during build"
         )
-        receipt = {
-            "schemaVersion": 1,
-            "name": name,
-            "repository": repo,
-            "sourceCommit": source,
-            "version": version,
-            "sdkCommit": sdk,
-            "image": image,
-            "arm64Digest": arm64,
-            "symbolsDigest": symbols,
-            "descriptorDigest": descriptor_digest,
-            "cargoLockSha256": hex_sha(src / "Cargo.lock"),
-            "rustToolchainSha256": hex_sha(src / "rust-toolchain.toml"),
-        }
-        (out / "release.json").write_bytes(compact(receipt) + b"\n")
+        return receipt
 
 
 def pack(source, destination):
@@ -405,13 +440,16 @@ if __name__ == "__main__":
     parser.add_argument("version")
     parser.add_argument("destination", type=Path)
     parser.add_argument("--archive", action="store_true", help="Write the candidate as a new .tar.gz file")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--arch", choices=ARCHES, help="Build a native runtime and its symbols")
+    mode.add_argument("--assemble", action="store_true", help="Prepare the chart using AMD64 and ARM64 JSON inputs")
     args = parser.parse_args()
-    # Keep checked-out file modes stable for COPY. The checkout and output roots are private.
     os.umask(0o022)
-    if args.archive:
-        with tempfile.TemporaryDirectory() as tmp:
-            candidate = Path(tmp) / "candidate"
-            build(args.provider, args.source, args.version, candidate)
+    platforms = {a: json.loads(os.environ[a.upper()]) for a in ARCHES} if args.assemble else None
+    with tempfile.TemporaryDirectory() as tmp:
+        candidate = Path(tmp) / "candidate" if args.archive else args.destination
+        receipt = build(args.provider, args.source, args.version, candidate, args.arch, platforms)
+        if args.archive:
             pack(candidate, args.destination)
-    else:
-        build(args.provider, args.source, args.version, args.destination)
+        if args.arch:
+            print(compact(receipt).decode())

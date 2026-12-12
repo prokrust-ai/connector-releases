@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline checks for the public ARM64 build and archive."""
+"""Offline checks for the public native builds and archive."""
 
 from pathlib import Path
 import hashlib
+import io
 import json
 import sys
 import tarfile
@@ -98,11 +99,12 @@ class Layout(unittest.TestCase):
         self.blobs.mkdir(parents=True)
         self.labels = {"org.opencontainers.image.version": "1.2.3"}
         self.layer = self.blob(build.LAYER, b"layer bytes")
+        platform = {"os": "linux", "architecture": "arm64"}
         config = self.blob(
-            build.CONFIG, build.compact({**build.PLATFORM, "config": {"Labels": self.labels}})
+            build.CONFIG, build.compact({**platform, "config": {"Labels": self.labels}})
         )
         manifest = dict(schemaVersion=2, mediaType=build.MANIFEST, config=config, layers=[self.layer])
-        self.leaf = dict(self.blob(build.MANIFEST, build.compact(manifest)), platform=build.PLATFORM)
+        self.leaf = dict(self.blob(build.MANIFEST, build.compact(manifest)), platform=platform)
         (self.root / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
         self.index = self.root / "index.json"
         self.write_index([dict(self.leaf, annotations={"org.opencontainers.image.ref.name": "latest"})])
@@ -118,20 +120,20 @@ class Layout(unittest.TestCase):
         )
 
     def test_index_identity(self):
-        self.assertEqual(build.finalize_layout(self.root, self.labels), self.leaf["digest"])
+        self.assertEqual(build.finalize_layout(self.root, self.labels, "arm64"), self.leaf)
         self.assertEqual(json.loads(self.index.read_bytes())["manifests"], [self.leaf])
         with self.assertRaises(ValueError):
-            build.finalize_layout(self.root, {"org.opencontainers.image.version": "1.2.4"})
+            build.finalize_layout(self.root, {"org.opencontainers.image.version": "1.2.4"}, "arm64")
 
     def test_reject_extra_files_and_altered_layers(self):
         extra = self.blobs / ("5" * 64)
         extra.write_bytes(b"unexpected")
         with self.assertRaises(ValueError):
-            build.finalize_layout(self.root, self.labels)
+            build.finalize_layout(self.root, self.labels, "arm64")
         extra.unlink()
         (self.blobs / self.layer["digest"][7:]).write_bytes(b"wrong bytes")
         with self.assertRaises(ValueError):
-            build.finalize_layout(self.root, self.labels)
+            build.finalize_layout(self.root, self.labels, "arm64")
 
     def test_reject_mixed_or_wrong_platform(self):
         for entries in (
@@ -140,7 +142,23 @@ class Layout(unittest.TestCase):
         ):
             self.write_index(entries)
             with self.assertRaises(ValueError):
-                build.finalize_layout(self.root, self.labels)
+                build.finalize_layout(self.root, self.labels, "arm64")
+
+    def test_linux_machine_types(self):
+        for arch, machine in [("arm64", 183), ("amd64", 62)]:
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz") as layer:
+                binary = tarfile.TarInfo("usr/local/bin/connector")
+                binary.mode = 0o555
+                binary.size = 20
+                header = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
+                layer.addfile(binary, io.BytesIO(header))
+            layer = self.blob(build.LAYER, data.getvalue())
+            descriptor = self.blob(build.MANIFEST, build.compact({"layers": [layer]}))
+            build.check_binary(self.root, dict(descriptor, platform={"architecture": arch}))
+            other = "arm64" if arch == "amd64" else "amd64"
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                build.check_binary(self.root, dict(descriptor, platform={"architecture": other}))
 
 
 class Handoff(unittest.TestCase):
