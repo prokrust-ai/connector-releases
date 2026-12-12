@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 180
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      ciphertext_sha256: ${{ steps.seal.outputs.ciphertext_sha256 }}
+      archive_sha256: ${{ steps.build.outputs.archive_sha256 }}
     steps:
       - name: Require a maintainer for dispatch and reruns
         env:
@@ -63,6 +63,7 @@ jobs:
           version: v3.19.0
 
       - name: Build the selected ARM64 release
+        id: build
         env:
           PROVIDER: ${{ inputs.provider }}
           SOURCE: ${{ inputs.source }}
@@ -73,22 +74,16 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$DOCKER_CONFIG"
           docker buildx create --driver docker-container --use --bootstrap
-          python3 -I -B scripts/build_release.py "$PROVIDER" "$SOURCE" "$VERSION" "$RUNNER_TEMP/candidate"
+          python3 -I -B scripts/build_release.py --archive "$PROVIDER" "$SOURCE" "$VERSION" "$RUNNER_TEMP/candidate.tar.gz"
+          digest=$(sha256sum "$RUNNER_TEMP/candidate.tar.gz")
+          echo "archive_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
-      - name: Encrypt for the publishing job
-        id: seal
-        run: |
-          set -euo pipefail
-          python3 -I -B scripts/encrypt_candidate.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate.cms" ci/transport.pem
-          digest=$(sha256sum "$RUNNER_TEMP/candidate.cms")
-          echo "ciphertext_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload the encrypted release
+      - name: Upload the unsigned release
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: connector-release-v1
-          path: ${{ runner.temp }}/candidate.cms
+          path: ${{ runner.temp }}/candidate.tar.gz
           if-no-files-found: error
           compression-level: 0
           overwrite: false
@@ -116,7 +111,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           merge-multiple: true
-          path: ${{ runner.temp }}/sealed
+          path: ${{ runner.temp }}/download
       - uses: azure/setup-helm@0697c8e2d5a705b86834a17ed8d5d2a996d3a464 # v5
         with:
           version: v3.19.0
@@ -129,7 +124,7 @@ jobs:
           SOURCE: ${{ inputs.source }}
           VERSION: ${{ inputs.version }}
           MODE: ${{ inputs.mode }}
-          CIPHERTEXT_SHA256: ${{ needs.build.outputs.ciphertext_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
           FEDERATION_PROVIDER: ${{ vars.FEDERATION_PROVIDER }}
           GH_CHART_APP_ID: ${{ vars.GH_CHART_APP_ID }}
           GH_CHART_INSTALLATION: ${{ vars.GH_CHART_INSTALLATION }}

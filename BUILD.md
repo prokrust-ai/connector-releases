@@ -15,7 +15,7 @@ cannot publish or sign a release.
 
 ## Local checks
 
-Use Python 3.11 or later, Git, Helm 3.19, OpenSSL and Docker Buildx with
+Use Python 3.11 or later, Git, Helm 3.19 and Docker Buildx with
 Linux ARM64 and OCI directory export support.
 
 ```sh
@@ -29,7 +29,7 @@ candidate in that directory for inspection. Keep it out of source control.
 
 ## Handoff
 
-The private temporary directory contains the following files.
+Use `--archive` to write the same files to a new `.tar.gz` file. The candidate contains the following files.
 
 - `runtime/` and `symbols/` are OCI layouts, each with one Linux ARM64 manifest.
 - `release.json` binds the provider, source, SDK revision, version, input hashes,
@@ -38,8 +38,8 @@ The private temporary directory contains the following files.
 - `chart/` contains the prepared public chart with matching controller and runtime
   image digests, schemas and controller reference.
 
-The build encrypts the complete archive to `ci/transport.pem` and uploads only
-`candidate.cms` in the `connector-release-v1` artifact for one day. Download
-the exact artifact ID from the build job and check the encrypted file against
-the job's SHA-256 output before decryption. Treat the contents as untrusted
-until the publishing job validates the source and digest bindings independently.
+The build uploads `candidate.tar.gz` as the public `connector-release-v1`
+artifact for one day. Keep credentials and private data out of the build.
+The publisher downloads the exact artifact ID, checks the archive SHA-256
+against the build output, and validates the files and their source before
+requesting short-lived access to release credentials.
