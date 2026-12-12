@@ -163,14 +163,24 @@ def finalize_layout(directory, labels, arch):
 
 
 def check_binary(directory, entry):
-    """Verify the machine type of the actual executable in the final COPY layer."""
+    """Check the newest connector executable, allowing later layers such as licenses."""
     blobs = directory / "blobs/sha256"
     manifest = json.loads((blobs / entry["digest"][7:]).read_bytes())
-    layer = blobs / manifest["layers"][-1]["digest"][7:]
-    with tarfile.open(layer, "r:gz") as archive:
-        binary = archive.getmember("usr/local/bin/connector")
-        require(binary.isfile() and binary.mode & 0o111, "Missing connector executable")
-        header = archive.extractfile(binary).read(20)
+    target = "usr/local/bin/connector"
+    for layer in reversed(manifest["layers"]):
+        with tarfile.open(blobs / layer["digest"][7:], "r:gz") as archive:
+            # These scratch images only COPY files. Never fall back through a
+            # whiteout to an executable that the runtime cannot see.
+            require(not any(Path(m.name).name.startswith(".wh.") for m in archive), "Unexpected whiteout")
+            try:
+                binary = archive.getmember(target)
+            except KeyError:
+                continue
+            require(binary.isfile() and binary.mode & 0o111, "Invalid connector executable")
+            header = archive.extractfile(binary).read(20)
+            break
+    else:
+        raise ValueError("Missing connector executable")
     machine = {"amd64": 62, "arm64": 183}[entry["platform"]["architecture"]]
     require(len(header) == 20 and header[:6] == b"\x7fELF\x02\x01"
             and int.from_bytes(header[18:20], "little") == machine, "Wrong connector ELF architecture")
