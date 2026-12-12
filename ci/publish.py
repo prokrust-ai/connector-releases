@@ -66,7 +66,7 @@ def secret(access, name, version="latest"):
     return base64.b64decode(registry.decode(raw)["payload"]["data"], validate=True)
 
 
-def extract(path, destination, expected):
+def extract(path, destination, expected, *, platform=False):
     """Check the build digest, then accept only bounded, unique, regular files."""
     require(registry.HEX.fullmatch(expected) and path.is_file() and not path.is_symlink()
             and 0 < path.stat().st_size <= LIMIT and build.hex_sha(path) == expected,
@@ -85,9 +85,11 @@ def extract(path, destination, expected):
                     and name not in seen and len(seen) < 192 and 0 <= entry.size <= LIMIT and size <= LIMIT,
                     "Invalid release archive entry")
             seen.add(name)
-            allowed = name in {"release.json", *build.FILES} or name.startswith("chart/")
-            if not allowed:
+            if platform:
                 require(re.fullmatch(r"(runtime|symbols)/(index\.json|oci-layout|blobs/sha256/[0-9a-f]{64})", name),
+                        "Unexpected platform file")
+            else:
+                require(name in {"release.json", *build.FILES} or name.startswith("chart/"),
                         "Unexpected release file")
             if "/blobs/sha256/" not in name:
                 require(entry.size <= registry.MAX_JSON, "Oversized release metadata")
@@ -114,8 +116,8 @@ def check_tag(slug, source, version):
 def validate(root, slug, source, version):
     record = registry.decode((root / "release.json").read_bytes())
     require(set(record) == {"schemaVersion", "name", "repository", "sourceCommit", "version", "sdkCommit",
-                            "image", "arm64Digest", "symbolsDigest", "descriptorDigest", "cargoLockSha256",
-                            "rustToolchainSha256"} and record["schemaVersion"] == 1
+                            "image", "platforms", "descriptorDigest", "cargoLockSha256",
+                            "rustToolchainSha256"} and record["schemaVersion"] == 2
             and record["name"] == "connector-" + slug and record["sourceCommit"] == source
             and record["version"] == version and record["repository"] == "https://github.com/prokrust-ai/connector-" + slug
             and registry.digest((root / "descriptor.json").read_bytes()) == record["descriptorDigest"],
@@ -124,10 +126,9 @@ def validate(root, slug, source, version):
         link = f"https://raw.githubusercontent.com/prokrust-ai/connector-{slug}/{source}/{path}"
         _, data, _ = registry.call(link)
         require(record[field] == registry.digest(data)[7:], "Provider toolchain or dependency mismatch")
-    runtime = registry.layout(root, record, False)
-    symbols = registry.layout(root, record, True)
+    images = registry.layouts(root, record)
     chart.validate(root, record)
-    return record, runtime, symbols
+    return record, images
 
 
 def main():
@@ -146,8 +147,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=temp) as work:
         scratch = Path(work)
         root = scratch / "unpacked"
-        extract(temp / "download/candidate.tar.gz", root, os.environ["ARCHIVE_SHA256"])
-        record, runtime, symbols = validate(root, slug, source, version)
+        download = temp / "download"
+        extract(download / "metadata.tar.gz", root, os.environ["METADATA_SHA256"])
+        for arch in build.ARCHES:
+            extract(download / f"{arch}.tar.gz", root / arch, os.environ[arch.upper() + "_SHA256"], platform=True)
+        record, images = validate(root, slug, source, version)
         print("Verified image layouts, chart, descriptor and schema hashes", flush=True)
         access = token()
         app = secret(access, "ci-github-chart-exporter")
@@ -159,8 +163,8 @@ def main():
         build.verify_provider(slug, source)
         if not dry:
             check_tag(slug, source, version)
-        target.publish(record, runtime, symbols, secret(access, "prokrust-release-connector-private-key", "1"))
-        print("Verified delegated signatures on the ARM64 manifest and index", flush=True)
+        target.publish(record, images, secret(access, "prokrust-release-connector-private-key", "1"))
+        print("Verified delegated signatures on AMD64 and ARM64 manifests and the index", flush=True)
         if not dry:
             chart_info = chart.publish(root, record, app, dry_run=False)
         result = dict(record, chart=chart_info, signingKeyId=registry.KEY_ID, mode=mode,

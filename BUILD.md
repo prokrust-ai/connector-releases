@@ -1,45 +1,53 @@
-# Building a connector candidate
+# Building connector images
 
-Run **Build release** on protected `main` in `prokrust-ai/connector-releases`.
-Choose a provider, enter its current full commit SHA on protected `main`,
-and supply a release version such as `1.2.3` or `1.2.3-rc.1`. The major
-version and any release candidate number must be positive. Omit a leading
-`v`. Both the original dispatcher and anyone rerunning the build need the
-Maintain or Admin role in this repository.
+Use **Build release** on protected `main` in `prokrust-ai/connector-releases`.
+Select a provider, its full protected main SHA and a version such as
+`1.6.0-rc.2` without a leading `v`. The dispatcher and anyone rerunning a
+build need the Maintain or Admin role.
 
-The job checks the provider repository ID, branch protection and successful
-`CI` check at that exact commit. It builds the runtime and debug symbols on a
-GitHub-hosted ARM64 runner. It derives registry files from the provider's Helm
-template and verifies the rendered descriptor and schema bytes. The builder
-cannot publish or sign a release.
+GitHub Actions builds Linux AMD64 and ARM64 in parallel on native runners.
+Each job checks the provider identity and CI result, builds the runtime and
+debug symbols, and checks the architecture of the connector executable.
+The symbols label identifies the matching runtime manifest. A separate
+unprivileged job assembles the chart from the same source and both manifest
+descriptors. Both chart roles pin one OCI index, ordered AMD64 then ARM64.
 
 ## Local checks
 
-Use Python 3.11 or later, Git, Helm 3.19 and Docker Buildx with
-Linux ARM64 and OCI directory export support.
+Use Python 3.12 or later, Git, Helm 3.19 and Docker Buildx with OCI directory
+export. Run the tests from this repository.
 
 ```sh
-python3 -I -B tests/test_build_release.py
-python3 -I -B scripts/build_release.py synthetic "$SOURCE" "$VERSION" "$OUTPUT"
+python3 -B -m unittest discover -s tests -v
 ```
 
-Set `SOURCE` and `VERSION` as above. Set `OUTPUT` to a new directory outside
-the checkout. No registry login is required. The local command leaves the
-candidate in that directory for inspection. Keep it out of source control.
+Set `SOURCE` and `VERSION` as above and `ARCH` to `amd64` or `arm64` on the
+corresponding Linux host. Use a new directory outside the checkout for
+`OUTPUT`. No registry login is required.
+
+```sh
+python3 -I -B scripts/build_release.py --arch "$ARCH" synthetic "$SOURCE" "$VERSION" "$OUTPUT/$ARCH" > "$OUTPUT/$ARCH.json"
+```
+
+After copying both JSON summaries to the same output directory, build the
+chart and release metadata.
+
+```sh
+AMD64="$(cat "$OUTPUT/amd64.json")" ARM64="$(cat "$OUTPUT/arm64.json")" \
+  python3 -I -B scripts/build_release.py --assemble synthetic "$SOURCE" "$VERSION" "$OUTPUT/metadata"
+```
 
 ## Handoff
 
-Use `--archive` to write the same files to a new `.tar.gz` file. The candidate contains the following files.
+Use `--archive` with a new `.tar.gz` destination to package a job's output.
+Each architecture archive contains a runtime and a symbols OCI layout.
+The metadata archive contains the prepared chart, descriptor, schemas
+and a version 2 release record with the source, SDK revision, input hashes,
+index digest and both runtime and symbol digests under `platforms`.
 
-- `runtime/` and `symbols/` are OCI layouts, each with one Linux ARM64 manifest.
-- `release.json` binds the provider, source, SDK revision, version, input hashes,
-  runtime index digest, ARM64 manifest digest, symbol manifest digest and descriptor.
-- `descriptor.json`, `connection-v1.json` and `selector-v1.json` are the rendered registry data.
-- `chart/` contains the prepared public chart with matching controller and runtime
-  image digests, schemas and controller reference.
-
-The build uploads `candidate.tar.gz` as the public `connector-release-v1`
-artifact for one day. Keep credentials and private data out of the build.
-The publisher downloads the exact artifact ID, checks the archive SHA-256
-against the build output, and validates the files and their source before
-requesting short-lived access to release credentials.
+All three unsigned archives are public for one day. The isolated publisher
+downloads the exact artifact IDs, checks each archive SHA-256, rebuilds the
+index from the validated platform records and checks the chart against the
+source before requesting release credentials. It never runs provider code.
+Debug symbols use separate `VERSION-amd64-symbols` and `VERSION-arm64-symbols`
+tags. Keep credentials and private data out of the build.

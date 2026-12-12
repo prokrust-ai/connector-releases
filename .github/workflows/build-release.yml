@@ -37,11 +37,24 @@ jobs:
       github.repository == 'prokrust-ai/connector-releases' &&
       github.repository_id == '1494293567' &&
       github.ref == 'refs/heads/main' && github.ref_protected
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    env:
+      ARCH: ${{ matrix.arch }}
     outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      archive_sha256: ${{ steps.build.outputs.archive_sha256 }}
+      amd64: ${{ steps.build.outputs.amd64 }}
+      arm64: ${{ steps.build.outputs.arm64 }}
+      amd64_id: ${{ steps.handoff.outputs.amd64_id }}
+      arm64_id: ${{ steps.handoff.outputs.arm64_id }}
+      amd64_sha256: ${{ steps.build.outputs.amd64_sha256 }}
+      arm64_sha256: ${{ steps.build.outputs.arm64_sha256 }}
     steps:
       - name: Require a maintainer for dispatch and reruns
         env:
@@ -58,11 +71,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: azure/setup-helm@0697c8e2d5a705b86834a17ed8d5d2a996d3a464 # v5
-        with:
-          version: v3.19.0
-
-      - name: Build the selected ARM64 release
+      - name: Build the Linux ${{ matrix.arch }} runtime and debug symbols
         id: build
         env:
           PROVIDER: ${{ inputs.provider }}
@@ -74,23 +83,76 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$DOCKER_CONFIG"
           docker buildx create --driver docker-container --use --bootstrap
-          python3 -I -B scripts/build_release.py --archive "$PROVIDER" "$SOURCE" "$VERSION" "$RUNNER_TEMP/candidate.tar.gz"
-          digest=$(sha256sum "$RUNNER_TEMP/candidate.tar.gz")
-          echo "archive_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          archive="$RUNNER_TEMP/$ARCH.tar.gz"
+          python3 -I -B scripts/build_release.py --arch "$ARCH" --archive \
+            "$PROVIDER" "$SOURCE" "$VERSION" "$archive" > "$RUNNER_TEMP/platform.json"
+          digest=$(sha256sum "$archive")
+          echo "${ARCH}_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          summary=$(tail -1 "$RUNNER_TEMP/platform.json" | jq -ce .)
+          echo "$ARCH=$summary" >> "$GITHUB_OUTPUT"
 
-      - name: Upload the unsigned release
+      - name: Upload the unsigned platform
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: connector-release-v1
-          path: ${{ runner.temp }}/candidate.tar.gz
+          name: connector-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+          retention-days: 1
+
+      - name: Record the exact platform artifact
+        id: handoff
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: echo "${ARCH}_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      archive_sha256: ${{ steps.chart.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@0697c8e2d5a705b86834a17ed8d5d2a996d3a464 # v5
+        with:
+          version: v3.19.0
+
+      - name: Pin both chart roles to the multi-platform image index
+        id: chart
+        env:
+          PROVIDER: ${{ inputs.provider }}
+          SOURCE: ${{ inputs.source }}
+          VERSION: ${{ inputs.version }}
+          AMD64: ${{ needs.build.outputs.amd64 }}
+          ARM64: ${{ needs.build.outputs.arm64 }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/build_release.py --assemble --archive \
+            "$PROVIDER" "$SOURCE" "$VERSION" "$RUNNER_TEMP/metadata.tar.gz"
+          digest=$(sha256sum "$RUNNER_TEMP/metadata.tar.gz")
+          echo "archive_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the unsigned chart and receipt
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connector-metadata-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/metadata.tar.gz
           if-no-files-found: error
           compression-level: 0
           overwrite: false
           retention-days: 1
 
   publish:
-    needs: build
+    needs: [build, assemble]
     if: >-
       github.repository == 'prokrust-ai/connector-releases' &&
       github.repository_id == '1494293567' &&
@@ -109,7 +171,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          artifact-ids: ${{ needs.build.outputs.amd64_id }},${{ needs.build.outputs.arm64_id }},${{ needs.assemble.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/download
       - uses: azure/setup-helm@0697c8e2d5a705b86834a17ed8d5d2a996d3a464 # v5
@@ -124,7 +186,9 @@ jobs:
           SOURCE: ${{ inputs.source }}
           VERSION: ${{ inputs.version }}
           MODE: ${{ inputs.mode }}
-          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          AMD64_SHA256: ${{ needs.build.outputs.amd64_sha256 }}
+          ARM64_SHA256: ${{ needs.build.outputs.arm64_sha256 }}
+          METADATA_SHA256: ${{ needs.assemble.outputs.archive_sha256 }}
           FEDERATION_PROVIDER: ${{ vars.FEDERATION_PROVIDER }}
           GH_CHART_APP_ID: ${{ vars.GH_CHART_APP_ID }}
           GH_CHART_INSTALLATION: ${{ vars.GH_CHART_INSTALLATION }}

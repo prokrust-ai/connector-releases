@@ -1,4 +1,4 @@
-"""Validate and publish immutable ARM64 layouts and their delegated signatures."""
+"""Validate and publish immutable Linux layouts and their delegated signatures."""
 import base64
 import hashlib
 import json
@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 from urllib import error, parse, request
+
+from scripts.build_release import ARCHES, image_index
 
 HOST = "https://ar.prokrust.io"
 INDEX = "application/vnd.oci.image.index.v1+json"
@@ -22,7 +24,6 @@ KEY_ID = "connector-1"
 SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 HEX = re.compile("[a-f0-9]{64}")
 MAX_JSON = 4 << 20
-ARM = {"os": "linux", "architecture": "arm64"}
 PROVIDERS = {"connector-" + slug for slug in ("synthetic", "gcs", "s3", "bigquery", "iceberg", "paimon")}
 
 
@@ -109,17 +110,19 @@ def sign(public, pem, payload):
     return sig
 
 
-def layout(root, record, symbols):
+def layout(root, record, arch, symbols):
     blobs = {}
     name = "symbols" if symbols else "runtime"
-    base = root / name
+    base = root / arch / name
     require(decode((base / "oci-layout").read_bytes()) == {"imageLayoutVersion": "1.0.0"}, "Wrong OCI layout")
     index = (base / "index.json").read_bytes()
     entry, = decode(index)["manifests"]
-    expected = record["symbolsDigest" if symbols else "arm64Digest"]
+    platform = {"architecture": arch, "os": "linux"}
+    pins = record["platforms"][arch]
+    expected = pins["symbolsDigest" if symbols else "digest"]
     require(index == canonical({"schemaVersion": 2, "mediaType": INDEX,
                                 "manifests": [{"digest": expected, "size": entry["size"],
-                                               "mediaType": MANIFEST, "platform": ARM}]}), "Wrong image index")
+                                               "mediaType": MANIFEST, "platform": platform}]}), "Wrong image index")
 
     def blob(desc, media, limit):
         sha = desc["digest"]
@@ -137,21 +140,36 @@ def layout(root, record, symbols):
             and doc["mediaType"] == MANIFEST and 0 < len(doc["layers"]) <= 32, "Invalid manifest")
     config = blob(doc["config"], CONFIG, MAX_JSON)
     image = decode(config.read_bytes())
-    require(all(image[k] == v for k, v in ARM.items()), "Expected ARM64 image")
+    require(all(image[k] == v for k, v in platform.items()), f"Expected Linux {arch} image")
     labels = {"org.opencontainers.image.source": record["repository"],
               "org.opencontainers.image.revision": record["sourceCommit"],
               "org.opencontainers.image.version": record["version"]}
     if symbols:
         labels.update({"io.prokrust.artifact.kind": "debug-symbols",
-                       "io.prokrust.runtime.digest": record["arm64Digest"]})
+                       "io.prokrust.runtime.digest": pins["digest"]})
     else:
-        require(record["image"] == HOST[8:] + "/prokrust/" + record["name"] + "@" + digest(index),
-                "Runtime index mismatch")
+        require(pins["size"] == len(manifest), "Incorrect runtime manifest size")
     require(all(image["config"]["Labels"].get(k) == v for k, v in labels.items()), "Unbound image labels")
     blobs[doc["config"]["digest"]] = config
     for layer in doc["layers"]:
         blobs[layer["digest"]] = blob(layer, LAYER, 768 << 20)
-    return index, manifest, blobs
+    require({path for path in base.rglob("*") if path.is_file()} == {
+        base / "oci-layout", base / "index.json", base / "blobs/sha256" / expected[7:], *blobs.values()
+    }, "Unexpected OCI files")
+    return manifest, blobs
+
+
+def layouts(root, record):
+    index = image_index(record["platforms"])
+    require(record["image"] == HOST[8:] + "/prokrust/" + record["name"] + "@" + digest(index),
+            "Runtime index mismatch")
+    manifests, symbols, blobs = {}, {}, {}
+    for arch in ARCHES:
+        manifests[arch], runtime_blobs = layout(root, record, arch, False)
+        symbols[arch], debug_blobs = layout(root, record, arch, True)
+        blobs.update(runtime_blobs)
+        blobs.update(debug_blobs)
+    return index, manifests, symbols, blobs
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -247,21 +265,28 @@ class Registry:
                 "Signature readback mismatch")
         verify(public, payload, base64.b64decode(layer["annotations"][SIGNATURE], validate=True))
 
-    def publish(self, record, runtime, symbols, pem):
+    def publish(self, record, images, pem):
         public = public_key()
-        index, manifest, blobs = runtime
-        _, debug, auxiliary = symbols
+        index, manifests, symbols, blobs = images
         version = record["version"]
-        symbol_tag = version + "-arm64-symbols"
-        require(record["image"] == self.repo + "@" + digest(index) and digest(manifest) == record["arm64Digest"]
-                and digest(debug) == record["symbolsDigest"], "Release mismatch")
-        for ref, data in ((version, index), (symbol_tag, debug)):
+        require(record["image"] == self.repo + "@" + digest(index)
+                and index == image_index(record["platforms"]), "Release mismatch")
+        tags = {version: index}
+        for arch in ARCHES:
+            pins = record["platforms"][arch]
+            require(digest(manifests[arch]) == pins["digest"] and len(manifests[arch]) == pins["size"]
+                    and digest(symbols[arch]) == pins["symbolsDigest"], "Platform mismatch")
+            tags[f"{version}-{arch}-symbols"] = symbols[arch]
+        for ref, data in tags.items():
             require(self.get(ref) in (None, data), "Version already bound to a different digest")
         if self.write:
-            for sha, path in (blobs | auxiliary).items():
+            for sha, path in blobs.items():
                 self.put_blob(sha, path)
-            self.put(symbol_tag, debug, MANIFEST)
-            self.put(digest(manifest), manifest, MANIFEST)
+            for arch in ARCHES:
+                self.put(f"{version}-{arch}-symbols", symbols[arch], MANIFEST)
+                self.put(digest(manifests[arch]), manifests[arch], MANIFEST)
+        for arch in ARCHES:
+            self.signature(digest(manifests[arch]), public, pem)
+        if self.write:
             self.put(version, index, INDEX)
-        for item in (manifest, index):
-            self.signature(digest(item), public, pem)
+        self.signature(digest(index), public, pem)
