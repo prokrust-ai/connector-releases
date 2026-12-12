@@ -66,8 +66,11 @@ def secret(access, name, version="latest"):
     return base64.b64decode(registry.decode(raw)["payload"]["data"], validate=True)
 
 
-def extract(path, destination):
-    """Accept only bounded, unique, regular files. No archive extraction hooks."""
+def extract(path, destination, expected):
+    """Check the build digest, then accept only bounded, unique, regular files."""
+    require(registry.HEX.fullmatch(expected) and path.is_file() and not path.is_symlink()
+            and 0 < path.stat().st_size <= LIMIT and build.hex_sha(path) == expected,
+            "Release archive differs from the build output")
     seen = set()
     size = 0
     with tarfile.open(path, mode="r|gz") as bundle:
@@ -93,16 +96,6 @@ def extract(path, destination):
             with target.open("xb") as output:
                 shutil.copyfileobj(bundle.extractfile(entry), output)
             require(target.stat().st_size == entry.size, "Truncated artifact")
-
-
-def unseal(candidate, expected, directory, key):
-    require(registry.HEX.fullmatch(expected) and candidate.is_file() and not candidate.is_symlink()
-            and 0 < candidate.stat().st_size <= LIMIT and build.hex_sha(candidate) == expected,
-            "Encrypted artifact differs from the build output")
-    archive = directory / "candidate.tar.gz"
-    registry.openssl("cms", "-decrypt", "-binary", "-inform", "DER", "-in", candidate.resolve(),
-                     "-recip", ROOT / "ci/transport.pem", "-inkey", "/dev/stdin", "-out", archive, data=key)
-    extract(archive, directory / "unpacked")
 
 
 def check_tag(slug, source, version):
@@ -149,15 +142,14 @@ def main():
     if not dry:
         check_tag(slug, source, version)
     print("Validated publisher and provider identities", flush=True)
-    access = token()
     temp = Path(os.environ["RUNNER_TEMP"])
     with tempfile.TemporaryDirectory(dir=temp) as work:
         scratch = Path(work)
-        unseal(temp / "sealed/candidate.cms", os.environ["CIPHERTEXT_SHA256"], scratch,
-               secret(access, "prokrust-connector-build-transport", "1"))
         root = scratch / "unpacked"
+        extract(temp / "download/candidate.tar.gz", root, os.environ["ARCHIVE_SHA256"])
         record, runtime, symbols = validate(root, slug, source, version)
         print("Verified image layouts, chart, descriptor and schema hashes", flush=True)
+        access = token()
         app = secret(access, "ci-github-chart-exporter")
         chart_info = chart.publish(root, record, app, dry_run=True)
         auth = registry.decode(secret(access, "ci-" + record["name"] + "-final-harbor-publisher"))

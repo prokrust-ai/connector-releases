@@ -72,6 +72,23 @@ class Publishing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 repo.publish(record, runtime, symbols, pem)
 
+    def test_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "release.json").write_bytes(b"{}")
+            bundle = root / "candidate.tar.gz"
+            publish.build.pack(source, bundle)
+            expected = publish.build.hex_sha(bundle)
+            publish.extract(bundle, root / "unpacked", expected)
+            self.assertEqual((root / "unpacked/release.json").read_bytes(), b"{}")
+            with bundle.open("ab") as changed:
+                changed.write(b"changed")
+            with self.assertRaisesRegex(ValueError, "differs from the build output"):
+                publish.extract(bundle, root / "changed", expected)
+            self.assertFalse((root / "changed").exists())
+
     def test_invalid_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "candidate"
@@ -82,7 +99,7 @@ class Publishing(unittest.TestCase):
                     entry.size = 1
                     tf.addfile(entry, io.BytesIO(b"a"))
                 with self.assertRaises(ValueError):
-                    publish.extract(path, Path(tmp) / "scratch")
+                    publish.extract(path, Path(tmp) / "scratch", publish.build.hex_sha(path))
 
     def test_dispatch(self):
         for event in ("pull_request", "pull_request_target", "push", "workflow_call"):

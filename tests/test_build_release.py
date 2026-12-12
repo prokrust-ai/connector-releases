@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline checks for the public ARM64 build and encrypted handoff."""
+"""Offline checks for the public ARM64 build and archive."""
 
 from pathlib import Path
 import hashlib
 import json
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -13,7 +12,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build_release as build
-from encrypt_candidate import encrypt
 
 
 class Selection(unittest.TestCase):
@@ -146,69 +144,27 @@ class Layout(unittest.TestCase):
 
 
 class Handoff(unittest.TestCase):
-    def test_encryption(self):
+    def test_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "source"
             (source / "chart").mkdir(parents=True)
             (source / "chart/Chart.yaml").write_bytes(b"name: example\n")
             (source / "release.json").write_bytes(b"{}\n")
-            certificate, private = root / "cert.pem", root / "key.pem"
-            subprocess.run(
-                [
-                    "openssl",
-                    "req",
-                    "-new",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=example.test",
-                    "-keyout",
-                    private,
-                    "-out",
-                    certificate,
-                ],
-                capture_output=True,
-                check=True,
-            )
-            encrypted = root / "candidate.cms"
-            encrypt(source, encrypted, certificate)
-            decrypted = root / "bundle.tar.gz"
-            subprocess.run(
-                [
-                    "openssl",
-                    "cms",
-                    "-decrypt",
-                    "-binary",
-                    "-inform",
-                    "DER",
-                    "-in",
-                    encrypted,
-                    "-recip",
-                    certificate,
-                    "-inkey",
-                    private,
-                    "-out",
-                    decrypted,
-                ],
-                check=True,
-            )
-            with tarfile.open(decrypted, "r:gz") as archive:
+            bundle = root / "candidate.tar.gz"
+            build.pack(source, bundle)
+            with tarfile.open(bundle, "r:gz") as archive:
                 self.assertEqual(archive.getnames(), ["chart/Chart.yaml", "release.json"])
                 for member in archive:
                     self.assertTrue(member.isfile())
                     self.assertEqual(
                         archive.extractfile(member).read(), (source / member.name).read_bytes()
                     )
+            with self.assertRaises(FileExistsError):
+                build.pack(source, bundle)
+            (source / "link").symlink_to(bundle)
             with self.assertRaises(ValueError):
-                encrypt(source, encrypted, certificate)
-            (source / "link").symlink_to(certificate)
-            with self.assertRaises(ValueError):
-                encrypt(source, root / "other.cms", certificate)
+                build.pack(source, root / "other.tar.gz")
 
 
 if __name__ == "__main__":

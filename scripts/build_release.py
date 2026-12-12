@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 import urllib.request
@@ -383,13 +384,34 @@ def build(slug, source, version, destination):
         (out / "release.json").write_bytes(compact(receipt) + b"\n")
 
 
+def pack(source, destination):
+    """Send only regular files, without runner-specific permissions or owner names."""
+    with tarfile.open(destination, "x:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as archive:
+        for path in sorted(source.rglob("*")):
+            require(not path.is_symlink(), "Symlink in release bundle")
+            if path.is_dir():
+                continue
+            require(path.is_file() and path.stat().st_nlink == 1, "Expected a single regular file")
+            entry = tarfile.TarInfo(path.relative_to(source).as_posix())
+            entry.size = path.stat().st_size
+            with path.open("rb") as data:
+                archive.addfile(entry, data)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("provider", choices=PROVIDERS)
     parser.add_argument("source")
     parser.add_argument("version")
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--archive", action="store_true", help="Write the candidate as a new .tar.gz file")
     args = parser.parse_args()
     # Keep checked-out file modes stable for COPY. The checkout and output roots are private.
     os.umask(0o022)
-    build(args.provider, args.source, args.version, args.destination)
+    if args.archive:
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / "candidate"
+            build(args.provider, args.source, args.version, candidate)
+            pack(candidate, args.destination)
+    else:
+        build(args.provider, args.source, args.version, args.destination)
