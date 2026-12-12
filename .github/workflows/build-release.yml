@@ -1,0 +1,142 @@
+name: Build release
+run-name: Build connector-${{ inputs.provider }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify without publishing, or publish an approved version tag
+        type: choice
+        required: true
+        default: verify
+        options: [verify, publish]
+      provider:
+        description: Provider to build
+        type: choice
+        required: true
+        options: [synthetic, gcs, bigquery, s3, iceberg, paimon]
+      source:
+        description: Full Git SHA of the provider's protected main branch
+        type: string
+        required: true
+      version:
+        description: Release version, for example 1.2.3 or 1.2.3-rc.1
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connector-release-${{ inputs.provider }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'prokrust-ai/connector-releases' &&
+      github.repository_id == '1494293567' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      ciphertext_sha256: ${{ steps.seal.outputs.ciphertext_sha256 }}
+    steps:
+      - name: Require a maintainer for dispatch and reruns
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for user in "$GITHUB_ACTOR" "$GITHUB_TRIGGERING_ACTOR"; do
+            [[ "$user" =~ ^[a-zA-Z0-9-]+$ ]]
+            role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .role_name)
+            [[ "$role" == admin || "$role" == maintain ]] || exit 1
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@0697c8e2d5a705b86834a17ed8d5d2a996d3a464 # v5
+        with:
+          version: v3.19.0
+
+      - name: Build the selected ARM64 release
+        env:
+          PROVIDER: ${{ inputs.provider }}
+          SOURCE: ${{ inputs.source }}
+          VERSION: ${{ inputs.version }}
+          GIT_TERMINAL_PROMPT: '0'
+          DOCKER_CONFIG: ${{ runner.temp }}/anonymous-docker
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$DOCKER_CONFIG"
+          docker buildx create --driver docker-container --use --bootstrap
+          python3 -I -B scripts/build_release.py "$PROVIDER" "$SOURCE" "$VERSION" "$RUNNER_TEMP/candidate"
+
+      - name: Encrypt for the publishing job
+        id: seal
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/encrypt_candidate.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate.cms" ci/transport.pem
+          digest=$(sha256sum "$RUNNER_TEMP/candidate.cms")
+          echo "ciphertext_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the encrypted release
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connector-release-v1
+          path: ${{ runner.temp }}/candidate.cms
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: >-
+      github.repository == 'prokrust-ai/connector-releases' &&
+      github.repository_id == '1494293567' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: production
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/sealed
+      - uses: azure/setup-helm@0697c8e2d5a705b86834a17ed8d5d2a996d3a464 # v5
+        with:
+          version: v3.19.0
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Check the artifact, sign the image and verify the chart
+        env:
+          PROVIDER: ${{ inputs.provider }}
+          SOURCE: ${{ inputs.source }}
+          VERSION: ${{ inputs.version }}
+          MODE: ${{ inputs.mode }}
+          CIPHERTEXT_SHA256: ${{ needs.build.outputs.ciphertext_sha256 }}
+          FEDERATION_PROVIDER: ${{ vars.FEDERATION_PROVIDER }}
+          GH_CHART_APP_ID: ${{ vars.GH_CHART_APP_ID }}
+          GH_CHART_INSTALLATION: ${{ vars.GH_CHART_INSTALLATION }}
+        run: python3 -I -B ci/publish.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-${{ inputs.provider }}-${{ inputs.version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: error
+          retention-days: 90

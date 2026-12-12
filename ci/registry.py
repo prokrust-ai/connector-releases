@@ -1,0 +1,267 @@
+"""Validate and publish immutable ARM64 layouts and their delegated signatures."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib import error, parse, request
+
+HOST = "https://ar.prokrust.io"
+INDEX = "application/vnd.oci.image.index.v1+json"
+MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+CONFIG = "application/vnd.oci.image.config.v1+json"
+LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
+SIGNATURE = "dev.cosignproject.cosign/signature"
+KEY = "ai.prokrust.release.key-id"
+SIMPLE = "application/vnd.dev.cosign.simplesigning.v1+json"
+KEY_ID = "connector-1"
+SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+HEX = re.compile("[a-f0-9]{64}")
+MAX_JSON = 4 << 20
+ARM = {"os": "linux", "architecture": "arm64"}
+PROVIDERS = {"connector-" + slug for slug in ("synthetic", "gcs", "s3", "bigquery", "iceberg", "paimon")}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def unique(items):
+    obj = dict(items)
+    require(len(items) == len(obj), "Duplicate JSON key")
+    return obj
+
+
+def decode(body):
+    require(len(body) <= MAX_JSON, "Metadata too large")
+    return json.loads(body.decode("utf-8"), object_pairs_hook=unique)
+
+
+def b64(body):
+    return base64.b64encode(body).decode("ascii")
+
+
+def digest(body):
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+def openssl(*args, data):
+    # No job environment in subprocesses. Private input only on stdin.
+    result = subprocess.run(["/usr/bin/openssl", *map(str, args)], input=data, capture_output=True,
+                            env={"PATH": os.defpath}, cwd="/", timeout=60)
+    require(result.returncode == 0, "Cryptographic operation failed")
+    return result.stdout
+
+
+def verify(public, message, signature):
+    require(len(signature) in range(8, 73), "Expected ECDSA signature")
+    with tempfile.TemporaryDirectory() as directory:
+        key, sig = Path(directory, "public.der"), Path(directory, "signature.der")
+        key.write_bytes(public)
+        sig.write_bytes(signature)
+        openssl("dgst", "-sha256", "-keyform", "DER", "-verify", key, "-signature", sig, data=message)
+
+
+def public_key():
+    directory = Path(__file__).resolve().parent
+    root = base64.b64decode((directory / "root.b64").read_text().strip(), validate=True)
+    require(digest(SPKI + root) == "sha256:1454d3fd1fed062672df4f8414768a20cc1b0858ab53d78804c25c8a84660e85",
+            "Wrong release root")
+    signed = decode((directory / "trust.json").read_bytes())
+    require(signed["keyId"] == "root", "Wrong trust issuer")
+    body = base64.b64decode(signed["payload"], validate=True)
+    verify(SPKI + root, body, base64.b64decode(signed["signature"], validate=True))
+    trust = decode(body)
+    require(trust["schemaVersion"] == 1 and trust["revision"] >= 1 and trust["expires"] > time.time(),
+            "Expired or invalid release trust")
+    key, = [k for k in trust["keys"] if k["id"] == KEY_ID]
+    require(key["role"] == "connector", "Connector delegation required")
+    point = base64.b64decode(key["publicKey"], validate=True)
+    require(len(point) == 65 and point[0] == 4, "Invalid P-256 delegation")
+    return SPKI + point
+
+
+def image_claim(repo, sha):
+    require(repo.split("/")[:-1] == ["ar.prokrust.io", "prokrust"] and repo.split("/")[-1] in PROVIDERS
+            and re.fullmatch(r"sha256:[a-f0-9]{64}", sha), "Unexpected image")
+    return canonical({"critical": {"identity": {"docker-reference": repo},
+                                   "image": {"docker-manifest-digest": sha},
+                                   "type": "cosign container image signature"}, "optional": None}) + b"\n"
+
+
+def sign(public, pem, payload):
+    derived = openssl("pkey", "-in", "/dev/stdin", "-passin", "pass:", "-pubout", "-outform", "DER", data=pem)
+    require(derived == public, "Unexpected private key")
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "claim")
+        path.write_bytes(payload)
+        sig = openssl("dgst", "-sha256", "-sign", "/dev/stdin", "-passin", "pass:", path, data=pem)
+    verify(public, payload, sig)
+    return sig
+
+
+def layout(root, record, symbols):
+    blobs = {}
+    name = "symbols" if symbols else "runtime"
+    base = root / name
+    require(decode((base / "oci-layout").read_bytes()) == {"imageLayoutVersion": "1.0.0"}, "Wrong OCI layout")
+    index = (base / "index.json").read_bytes()
+    entry, = decode(index)["manifests"]
+    expected = record["symbolsDigest" if symbols else "arm64Digest"]
+    require(index == canonical({"schemaVersion": 2, "mediaType": INDEX,
+                                "manifests": [{"digest": expected, "size": entry["size"],
+                                               "mediaType": MANIFEST, "platform": ARM}]}), "Wrong image index")
+
+    def blob(desc, media, limit):
+        sha = desc["digest"]
+        require(set(desc) <= {"mediaType", "size", "digest", "platform", "annotations"} and
+                desc["mediaType"] == media and re.fullmatch("sha256:[a-f0-9]{64}", sha), "Unexpected blob")
+        path = base / "blobs" / "sha256" / sha[7:]
+        require(type(desc["size"]) is int and 0 < desc["size"] == path.stat().st_size <= limit, "Blob size mismatch")
+        with path.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == sha[7:], "Blob hash mismatch")
+        return path
+
+    manifest = blob(entry, MANIFEST, MAX_JSON).read_bytes()
+    doc = decode(manifest)
+    require(set(doc) == {"schemaVersion", "mediaType", "config", "layers"} and doc["schemaVersion"] == 2
+            and doc["mediaType"] == MANIFEST and 0 < len(doc["layers"]) <= 32, "Invalid manifest")
+    config = blob(doc["config"], CONFIG, MAX_JSON)
+    image = decode(config.read_bytes())
+    require(all(image[k] == v for k, v in ARM.items()), "Expected ARM64 image")
+    labels = {"org.opencontainers.image.source": record["repository"],
+              "org.opencontainers.image.revision": record["sourceCommit"],
+              "org.opencontainers.image.version": record["version"]}
+    if symbols:
+        labels.update({"io.prokrust.artifact.kind": "debug-symbols",
+                       "io.prokrust.runtime.digest": record["arm64Digest"]})
+    else:
+        require(record["image"] == HOST[8:] + "/prokrust/" + record["name"] + "@" + digest(index),
+                "Runtime index mismatch")
+    require(all(image["config"]["Labels"].get(k) == v for k, v in labels.items()), "Unbound image labels")
+    blobs[doc["config"]["digest"]] = config
+    for layer in doc["layers"]:
+        blobs[layer["digest"]] = blob(layer, LAYER, 768 << 20)
+    return index, manifest, blobs
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise ValueError("Unexpected service redirect")
+
+
+def call(url, method="GET", headers=None, data=None, accept=(200,)):
+    client = request.build_opener(request.ProxyHandler({}), NoRedirect())
+    req = request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        response = client.open(req, timeout=240)
+    except error.HTTPError as exc:
+        response = exc
+    with response:
+        require(response.status in accept, "Unexpected response from " + parse.urlsplit(url).hostname +
+                " (" + str(response.status) + ")")
+        body = response.read(MAX_JSON + 1)
+        require(len(body) <= MAX_JSON, "Response too large")
+        return response.status, body, response.headers
+
+
+class Registry:
+    def __init__(self, name, auth, dry_run):
+        require(name in PROVIDERS, "Unexpected registry repository")
+        self.write = not dry_run
+        self.path = "prokrust/" + name
+        self.repo = HOST[8:] + "/" + self.path
+        self.base = HOST + "/v2/" + self.path
+        basic = b64((auth["username"] + ":" + auth["password"]).encode())
+        scope = "repository:" + self.path + ":pull,push"
+        query = parse.urlencode({"service": "harbor-registry", "scope": scope})
+        _, body, _ = call(HOST + "/service/token?" + query, headers={"Authorization": "Basic " + basic})
+        info = decode(body)
+        token = info.get("token") or info["access_token"]
+        self.headers = {"Authorization": "Bearer " + token}
+
+    def get(self, ref, blob=False):
+        require(re.fullmatch(r"(sha256:[0-9a-f]{64}|[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})", ref), "Invalid reference")
+        status, raw, _ = call(self.base + ("/blobs/" if blob else "/manifests/") + ref,
+                              headers={**self.headers, "Accept": INDEX + ", " + MANIFEST + ", */*"},
+                              accept=(200, 404))
+        if status == 404:
+            return None
+        if ref.startswith("sha256:"):
+            require(digest(raw) == ref, "Registry digest mismatch")
+        return raw
+
+    def put_blob(self, sha, src):
+        require(self.write and re.fullmatch("sha256:[a-f0-9]{64}", sha), "Invalid upload")
+        status, _, _ = call(self.base + "/blobs/" + sha, "HEAD", self.headers, accept=(200, 404))
+        if status == 200:
+            return
+        _, _, headers = call(self.base + "/blobs/uploads/", "POST", self.headers, b"", (202,))
+        url = parse.urljoin(self.base + "/", headers["Location"])
+        prefix = self.base + "/blobs/uploads/"
+        require(url.startswith(prefix) and re.fullmatch("[a-zA-Z0-9_-]+", parse.urlsplit(url).path.split("/")[-1])
+                and "digest" not in parse.parse_qs(parse.urlsplit(url).query) and "#" not in url, "Invalid upload URL")
+        data = src if isinstance(src, bytes) else src.read_bytes()
+        require(digest(data) == sha, "Unexpected blob data")
+        call(url + ("&" if "?" in url else "?") + "digest=" + parse.quote(sha), "PUT",
+             {**self.headers, "Content-Type": "application/octet-stream"}, data, (201,))
+
+    def put(self, ref, data, media):
+        require(self.write, "Upload in dry run")
+        old = self.get(ref)
+        if old is None:
+            call(self.base + "/manifests/" + ref, "PUT", {**self.headers, "Content-Type": media}, data, (201,))
+            old = self.get(ref)
+        require(old == data, "Immutable manifest conflict")
+
+    def signature(self, sha, public, pem):
+        payload = image_claim(self.repo, sha)
+        tag = sha.replace(":", "-") + ".sig"
+        signed = self.get(tag)
+        if signed is None:
+            signature = sign(public, pem, payload)
+            if not self.write:
+                return
+            self.put_blob(digest(b"{}"), b"{}")
+            self.put_blob(digest(payload), payload)
+            doc = {"schemaVersion": 2, "mediaType": MANIFEST,
+                   "config": {"mediaType": CONFIG, "size": 2, "digest": digest(b"{}")},
+                   "layers": [{"mediaType": SIMPLE, "size": len(payload), "digest": digest(payload),
+                               "annotations": {KEY: KEY_ID, SIGNATURE: b64(signature)}}]}
+            self.put(tag, canonical(doc) + b"\n", MANIFEST)
+            signed = self.get(tag)
+        doc = decode(signed)
+        layer, = doc["layers"]
+        require(doc["schemaVersion"] == 2 and doc["mediaType"] == MANIFEST and layer["mediaType"] == SIMPLE
+                and layer["size"] == len(payload) and layer["digest"] == digest(payload)
+                and self.get(layer["digest"], blob=True) == payload and layer["annotations"][KEY] == KEY_ID,
+                "Signature readback mismatch")
+        verify(public, payload, base64.b64decode(layer["annotations"][SIGNATURE], validate=True))
+
+    def publish(self, record, runtime, symbols, pem):
+        public = public_key()
+        index, manifest, blobs = runtime
+        _, debug, auxiliary = symbols
+        version = record["version"]
+        symbol_tag = version + "-arm64-symbols"
+        require(record["image"] == self.repo + "@" + digest(index) and digest(manifest) == record["arm64Digest"]
+                and digest(debug) == record["symbolsDigest"], "Release mismatch")
+        for ref, data in ((version, index), (symbol_tag, debug)):
+            require(self.get(ref) in (None, data), "Version already bound to a different digest")
+        if self.write:
+            for sha, path in (blobs | auxiliary).items():
+                self.put_blob(sha, path)
+            self.put(symbol_tag, debug, MANIFEST)
+            self.put(digest(manifest), manifest, MANIFEST)
+            self.put(version, index, INDEX)
+        for item in (manifest, index):
+            self.signature(digest(item), public, pem)
