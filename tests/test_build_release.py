@@ -3,9 +3,11 @@
 
 from pathlib import Path
 import hashlib
-import io
+import os
 import json
+import subprocess
 import sys
+import tomllib
 import tarfile
 import tempfile
 import unittest
@@ -34,60 +36,77 @@ class Selection(unittest.TestCase):
             "9" * 130 + ".1.2",
         ):
             with self.assertRaises(ValueError):
-                build.validate("synthetic", "b" * 40, version)
+                build.validate("connector-synthetic", "b" * 40, version)
         for source in ("main", "a" * 7, "0" * 40, "f" * 40 + "\n"):
             with self.assertRaises(ValueError):
-                build.validate("synthetic", source, "1.0.0")
+                build.validate("connector-synthetic", source, "1.0.0")
         with self.assertRaises(ValueError):
             build.validate("../other", "a" * 40, "1.0.0")
 
-    def test_branch_and_ci(self):
-        source = "a" * 40
-        repo = dict(
-            id=build.PROVIDERS["synthetic"],
-            full_name="prokrust-ai/connector-synthetic",
-            visibility="public",
-            default_branch="main",
-        )
-        branch = dict(
-            name="main", protected=True, commit=dict(sha=source, commit=dict(tree=dict(sha="c" * 40)))
-        )
-        run = dict(
-            id=1,
-            run_number=1,
-            run_attempt=2,
-            status="completed",
-            conclusion="success",
-            head_branch="main",
-            head_sha=source,
-            name="CI",
-            head_repository=repo,
-            path=".github/workflows/ci.yml",
-            event="push",
-        )
-        check = dict(
-            name="check", run_id=1, run_attempt=2, head_sha=source, status="completed", conclusion="success"
-        )
+    def test_web_release_and_isolated_caches(self):
+        build.validate("web-api", "a" * 40, "0.39.0-rc.1")
+        info = dict(name="web-api", version="0.39.0-rc.1", repository="https://github.com/prokrust-ai/web-api",
+                    sourceCommit="c"*40, cargoLockSha256="d"*64, rustToolchainSha256="e"*64)
+        own = "ar.prokrust.io/ci-cache-web-api/build:arm64"
+        shared = "ar.prokrust.io/ci-public-cache/rust:1.97.1-arm64"
+        with patch.dict(os.environ, CACHE_FROM=shared + "\n" + own, CACHE_TO=own):
+            targets = build.bake(info, "arm64")["target"]
+            self.assertEqual(targets["runtime"]["target"], "web-api")
+            self.assertEqual(targets["symbols"]["target"], "debug-symbols")
+            self.assertEqual(targets["runtime"]["args"], targets["symbols"]["args"])
+            self.assertEqual(targets["runtime"]["args"]["PROKRUST_BUILD_VERSION"], info["version"])
+            self.assertEqual(targets["runtime"]["args"]["SOURCE_DATE_EPOCH"], "0")
+            self.assertEqual(set(targets["runtime"]["args"]), {"PROKRUST_BUILD_VERSION", "SOURCE_DATE_EPOCH"})
+            self.assertEqual(targets["runtime"]["cache-to"][0]["ref"], own)
+            self.assertNotIn("cache-to", targets["symbols"])
+            self.assertEqual(len(targets["runtime"]["cache-from"]), 2)
+            for field, ref in [("CACHE_FROM", "bad.example/image:arm64"),
+                               ("CACHE_FROM", own.replace("web-api", "connector-s3")),
+                               ("CACHE_TO", shared), ("CACHE_TO", own.replace("arm64", "amd64"))]:
+                with patch.dict(os.environ, {field: ref}), self.assertRaisesRegex(ValueError, "cache"):
+                    build.bake(info, "arm64")
 
-        def validate():
-            response = [repo, branch, {"workflow_runs": [run]}, {"jobs": [check]}]
-            with patch.object(build, "public_api", side_effect=response):
-                return build.verify_provider("synthetic", source)
+    def test_only_local_version_changes(self):
+        for name in ("connector-synthetic", "web-api"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp)
+                section = "package"
+                if name == "web-api":
+                    section = "workspace.package"
+                    app = src / "crates/web-api"
+                    app.mkdir(parents=True)
+                    (app / "Cargo.toml").write_text('[package]\nname = "prokrust-web-api"\nversion.workspace = true\n')
+                manifest = src / "Cargo.toml"
+                manifest.write_text(f'[{section}]\nname = "prokrust-{name}"\nversion = "1.0.0"\n')
+                dep = '[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = "registry+https://example.test"\n'
+                lock = src / "Cargo.lock"
+                lock.write_text(dep + f'[[package]]\nname = "prokrust-{name}"\nversion = "1.0.0"\n')
+                build.version_cargo(src, name, "1.2.3-rc.1")
+                self.assertTrue(lock.read_text().startswith(dep))
+                self.assertEqual(tomllib.loads(lock.read_text())["package"][1]["version"], "1.2.3-rc.1")
+                self.assertIn('version = "1.2.3-rc.1"', manifest.read_text())
+                lock.write_text(lock.read_text().replace("1.2.3-rc.1", "2.0.0"))
+                with self.assertRaisesRegex(ValueError, "Stale"):
+                    build.version_cargo(src, name, "1.2.4")
 
-        self.assertEqual(validate(), "c" * 40)
-        for obj, field, value in (
-            (repo, "id", 1),
-            (repo, "visibility", "private"),
-            (branch, "protected", False),
-            (branch["commit"], "sha", "d" * 40),
-            (run, "event", "pull_request"),
-            (run, "conclusion", "failure"),
-            (run, "head_branch", "dev"),
-            (check, "run_attempt", 1),
-            (check, "conclusion", "skipped"),
-        ):
-            with patch.dict(obj, {field: value}), self.assertRaises(ValueError):
-                validate()
+    def test_snapshot_reads_commit_without_touching_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+            git("init", "-q")
+            source = repo / "Cargo.toml"
+            source.write_text("released")
+            git("add", "Cargo.toml")
+            git("-c", "user.email=test@example.invalid", "-c", "user.name=Fixture",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "test: add release fixture")
+            source.write_text("dirty")
+            out = repo / "snapshot"
+            build.snapshot(repo, git("rev-parse", "HEAD"), out)
+            self.assertEqual((out / source.name).read_text(), "released")
+            self.assertEqual(source.read_text(), "dirty")
+            with self.assertRaisesRegex(ValueError, "source"):
+                build.snapshot(repo, "a"*40, out)
 
 
 class Layout(unittest.TestCase):
@@ -144,37 +163,14 @@ class Layout(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build.finalize_layout(self.root, self.labels, "arm64")
 
-    def layer_file(self, path, body=b""):
-        data = io.BytesIO()
-        with tarfile.open(fileobj=data, mode="w:gz") as layer:
-            file = tarfile.TarInfo(path)
-            file.mode = 0o555
-            file.size = len(body)
-            layer.addfile(file, io.BytesIO(body))
-        return self.blob(build.LAYER, data.getvalue())
-
-    def executable(self, machine):
-        header = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
-        return self.layer_file("usr/local/bin/connector", header)
-
-    def check_layers(self, arch, *layers):
-        descriptor = self.blob(build.MANIFEST, build.compact({"layers": layers}))
-        build.check_binary(self.root, dict(descriptor, platform={"architecture": arch}))
-
-    def test_linux_machine_types(self):
-        for arch, machine in [("arm64", 183), ("amd64", 62)]:
-            self.check_layers(arch, self.executable(machine))
-            with self.assertRaisesRegex(ValueError, "ELF architecture"):
-                self.check_layers(arch, self.executable(machine), self.executable(245))
-
-    def test_paimon_license_follows_binary(self):
-        license = self.layer_file("usr/share/licenses/openssl/LICENSE.txt", b"license")
-        for arch, machine in [("arm64", 183), ("amd64", 62)]:
-            self.check_layers(arch, self.executable(machine), license)
-        with self.assertRaisesRegex(ValueError, "Missing connector"):
-            self.check_layers("amd64", license)
-        with self.assertRaisesRegex(ValueError, "whiteout"):
-            self.check_layers("amd64", self.executable(62), self.layer_file("usr/local/bin/.wh.connector"))
+    def test_symbol_digest_is_bound_after_export(self):
+        runtime = "sha256:" + "f"*64
+        leaf = build.finalize_layout(self.root, self.labels, "arm64", runtime)
+        self.assertNotEqual(leaf["digest"], self.leaf["digest"])
+        manifest = json.loads((self.blobs / leaf["digest"][7:]).read_bytes())
+        config = json.loads((self.blobs / manifest["config"]["digest"][7:]).read_bytes())
+        self.assertEqual(config["config"]["Labels"]["io.prokrust.runtime.digest"], runtime)
+        self.assertFalse((self.blobs / self.leaf["digest"][7:]).exists())
 
 
 class Handoff(unittest.TestCase):

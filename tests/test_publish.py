@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zlib
 from unittest.mock import patch
 
 from ci import publish, registry as r
@@ -14,9 +15,9 @@ from ci import publish, registry as r
 
 class MemoryRegistry(r.Registry):
     def __init__(self):
-        self.repo = "ar.prokrust.io/prokrust/connector-synthetic"
+        self.name = "connector-synthetic"
+        self.repo = "ar.prokrust.io/prokrust/" + self.name
         self.items = {}
-        self.write = True
 
     def get(self, ref, blob=False):
         return self.items.get(ref)
@@ -34,7 +35,11 @@ class MemoryRegistry(r.Registry):
 
 class Publishing(unittest.TestCase):
     def test_production_root(self):
-        self.assertEqual(len(r.public_key()), 91)
+        self.assertEqual(len(r.public_key("connector-synthetic")), 91)
+        self.assertEqual(r.key_id("web-api"), "web-api-1")
+        self.assertEqual(r.key_id("connector-s3"), "connector-1")
+        with self.assertRaises(ValueError):
+            r.public_key("operator")
 
     def test_claim(self):
         repo = "ar.prokrust.io/prokrust/connector-s3"
@@ -57,18 +62,23 @@ class Publishing(unittest.TestCase):
         index = r.image_index(platforms)
         self.assertEqual([entry["platform"]["architecture"] for entry in r.decode(index)["manifests"]],
                          ["amd64", "arm64"])
-        record = dict(version="1.2.0", image=repo.repo + "@" + r.digest(index), platforms=platforms)
+        record = dict(name=repo.name, version="1.2.0", image=repo.repo + "@" + r.digest(index), platforms=platforms)
         images = (index, manifests, symbols, {})
         with patch.object(r, "public_key", return_value=public):
-            repo.write = False
-            repo.publish(record, images, pem)
+            with self.assertRaises(ValueError):
+                repo.publish(record, images, b"wrong key")
             self.assertEqual(repo.items, {})
-            repo.write = True
             repo.publish(record, images, pem)
             before = dict(repo.items)
             repo.publish(record, images, pem)
             self.assertEqual(repo.items, before)
-            self.assertEqual(len([k for k in before if k.endswith(".sig")]), 3)
+            self.assertEqual(len([k for k in before if k.endswith(".sig")]), 5)
+            repo.verify_images(record)
+            sig = r.digest(symbols["amd64"]).replace(":", "-") + ".sig"
+            del repo.items[sig]
+            with self.assertRaisesRegex(ValueError, "Missing published signature"):
+                repo.verify_images(record)
+            repo.items = dict(before)
             for arch in manifests:
                 self.assertEqual(before["1.2.0-" + arch + "-symbols"], symbols[arch])
                 self.assertIn(r.digest(manifests[arch]).replace(":", "-") + ".sig", before)
@@ -97,27 +107,56 @@ class Publishing(unittest.TestCase):
                 (blobs / sha[7:]).write_bytes(data)
                 return dict(mediaType=media, digest=sha, size=len(data))
 
-            labels = {"org.opencontainers.image.source": record["repository"],
-                      "org.opencontainers.image.revision": record["sourceCommit"],
-                      "org.opencontainers.image.version": record["version"]}
+            labels = r.labels(record)
             if runtime:
                 labels.update({"io.prokrust.artifact.kind": "debug-symbols",
                                "io.prokrust.runtime.digest": binding or runtime["digest"]})
             config = blob(r.CONFIG, r.canonical(dict(os="linux", architecture=machine or arch,
-                                                     config=dict(Labels=labels))))
+                                                     config=dict(Labels=labels, Entrypoint=["/usr/local/bin/connector"]))))
             manifest = blob(r.MANIFEST, r.canonical(dict(mediaType=r.MANIFEST, schemaVersion=2,
-                            config=config, layers=[blob(r.LAYER, b"layer")])))
+                            config=config, layers=[blob(r.LAYER, layer(arch, bool(runtime), fault))])))
             manifest["platform"] = dict(os="linux", architecture=arch)
             (base / "index.json").write_bytes(r.canonical(dict(schemaVersion=2, mediaType=r.INDEX,
                                                                manifests=[manifest])))
             (base / "oci-layout").write_bytes(b'{"imageLayoutVersion":"1.0.0"}')
             return manifest
 
-        for fault in ("none", "swapped", "size", "foreign", "missing", "extra", "duplicate", "index"):
+        def layer(arch, symbols, fault):
+            machine = {"arm64": 183, "amd64": 62}[arch]
+            if fault == "bad-elf":
+                machine = 245
+            build_id = "d" * 40
+            header = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
+            note = bytes.fromhex("040000001400000003000000474e5500" + build_id)
+            path = ".build-id/dd/" + build_id[2:] + ".debug"
+            debug = header + note
+            crc = zlib.crc32(debug) ^ (fault == "bad-crc")
+            exe = header + note + Path(path).name.encode() + bytes(4) + crc.to_bytes(4, "little")
+            info = dict(schemaVersion=1, name="prokrust-connector-s3", buildId=build_id, linkage="static",
+                        binarySha256=r.digest(exe)[7:], binaryBytes=len(exe), debugPath=path,
+                        debugSha256=r.digest(debug)[7:], debugBytes=len(debug))
+            if fault == "bad-digest":
+                info["debugSha256"] = "0" * 64
+            files = {path: debug, info["name"] + ".json": r.canonical(info)} if symbols else {
+                "usr/local/bin/connector": exe, "usr/share/licenses/LICENSE": b"license"}
+            if fault == "whiteout":
+                files["usr/local/bin/.wh.connector"] = b""
+            body = io.BytesIO()
+            with tarfile.open(fileobj=body, mode="w:gz") as tar:
+                for path, data in files.items():
+                    entry = tarfile.TarInfo(path)
+                    entry.mode = 0o555
+                    entry.size = len(data)
+                    tar.addfile(entry, io.BytesIO(data))
+            return body.getvalue()
+
+        for fault in ("none", "swapped", "size", "foreign", "missing", "extra", "duplicate", "index",
+                      "bad-elf", "bad-crc", "bad-digest", "whiteout"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 record = dict(repository="https://github.com/prokrust-ai/connector-s3", sourceCommit="a"*40,
-                              version="1.6.0", name="connector-s3")
+                              version="1.6.0", name="connector-s3", cargoLockSha256="d"*64,
+                              rustToolchainSha256="e"*64)
                 pins = {}
                 for arch in ("arm64", "amd64"):
                     runtime = layout(arch, machine="s390x" if fault == "foreign" and arch == "amd64" else None)
@@ -132,7 +171,7 @@ class Publishing(unittest.TestCase):
                     index, manifests, debug, blobs = r.layouts(root, record)
                     self.assertEqual(set(manifests), {"amd64", "arm64"})
                     self.assertEqual(set(debug), set(manifests))
-                    self.assertEqual(len(blobs), 5)  # Four configs plus one shared layer.
+                    self.assertEqual(len(blobs), 8)
                     self.assertTrue(record["image"].endswith(r.digest(index)))
                     continue
                 if fault == "missing":
@@ -151,32 +190,18 @@ class Publishing(unittest.TestCase):
             root = Path(tmp)
             source = root / "source"
             source.mkdir()
-            (source / "release.json").write_bytes(b"{}")
+            (source / "runtime").mkdir()
+            (source / "runtime/index.json").write_bytes(b"{}")
             bundle = root / "candidate.tar.gz"
             publish.build.pack(source, bundle)
             expected = publish.build.hex_sha(bundle)
             publish.extract(bundle, root / "unpacked", expected)
-            self.assertEqual((root / "unpacked/release.json").read_bytes(), b"{}")
+            self.assertEqual((root / "unpacked/runtime/index.json").read_bytes(), b"{}")
             with bundle.open("ab") as changed:
                 changed.write(b"changed")
             with self.assertRaisesRegex(ValueError, "differs from the build output"):
                 publish.extract(bundle, root / "changed", expected)
             self.assertFalse((root / "changed").exists())
-
-    def test_archive_roles_are_separate(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name, platform in (("runtime/index.json", True), ("chart/values.yaml", False)):
-                source = root / name.split("/")[0]
-                (source / name).parent.mkdir(parents=True)
-                (source / name).write_bytes(b"{}")
-                archive = source.with_suffix(".tar.gz")
-                publish.build.pack(source, archive)
-                expected = publish.build.hex_sha(archive)
-                with self.assertRaises(ValueError):
-                    publish.extract(archive, root / "bad", expected, platform=not platform)
-                publish.extract(archive, root / "good", expected, platform=platform)
-                self.assertEqual((root / "good" / name).read_bytes(), b"{}")
 
     def test_invalid_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -190,12 +215,31 @@ class Publishing(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     publish.extract(path, Path(tmp) / "scratch", publish.build.hex_sha(path))
 
-    def test_dispatch(self):
-        for event in ("pull_request", "pull_request_target", "push", "workflow_call"):
-            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": event}), self.assertRaises(ValueError):
-                publish.identity()
+    def test_protected_tag_context(self):
+        name, source, version = "web-api", "d" * 40, "0.4.0-rc.1"
+        valid = dict(GITHUB_EVENT_NAME="push", GITHUB_REPOSITORY="prokrust-ai/web-api",
+                     GITHUB_REF="refs/tags/v" + version, GITHUB_REF_PROTECTED="true",
+                     GITHUB_SHA=source, WORKFLOW_COMMIT="c" * 40)
+        with patch.dict(os.environ, valid):
+            publish.identity(name, source, version)
+            for field, value in [("GITHUB_REF", "refs/heads/main"), ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                                 ("GITHUB_REPOSITORY", "prokrust-ai/connector-s3"), ("GITHUB_SHA", "a"*40),
+                                 ("GITHUB_REF_PROTECTED", "false"), ("WORKFLOW_COMMIT", "main")]:
+                with patch.dict(os.environ, {field: value}), self.assertRaises(ValueError):
+                    publish.identity(name, source, version)
 
-    def test_mismatched_tag(self):
-        ref = {"ref": "refs/tags/v1.2.3", "object": {"sha": "f" * 40, "type": "commit"}}
-        with patch.object(publish.build, "public_api", return_value=ref), self.assertRaises(ValueError):
-            publish.check_tag("s3", "e" * 40, "1.2.3")
+    def test_chart_retry_rejects_modified_receipt(self):
+        info = dict(name="web-api", sourceCommit="a"*40, version="0.3.1",
+                    repository="https://github.com/prokrust-ai/web-api", cargoLockSha256="d"*64,
+                    rustToolchainSha256="e"*64)
+        pins = {arch: dict(digest="sha256:"+digit*64, size=4, symbolsDigest="sha256:"+sym*64)
+                for arch, digit, sym in (("arm64","a","b"), ("amd64","c","d"))}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, WORKFLOW_COMMIT="b"*40):
+            root = Path(tmp)
+            rec = publish.receipt(root, info, pins, "123", root)
+            self.assertEqual(rec["signingKeyId"], "web-api-1")
+            self.assertNotIn("descriptorDigest", rec)
+            rec["version"] = "9.9.9"
+            (root / "release.json").write_bytes(r.canonical(rec) + b"\n")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                publish.publish_chart(root, info, root, root, root)

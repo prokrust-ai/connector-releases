@@ -1,23 +1,41 @@
-# Prokrust connector releases
+# Prokrust release workflows
 
-This repository contains the GitHub Actions release workflow for [Synthetic](https://github.com/prokrust-ai/connector-synthetic), [GCS](https://github.com/prokrust-ai/connector-gcs), [BigQuery](https://github.com/prokrust-ai/connector-bigquery), [S3](https://github.com/prokrust-ai/connector-s3), [Iceberg](https://github.com/prokrust-ai/connector-iceberg) and [Paimon](https://github.com/prokrust-ai/connector-paimon). Submit source changes to the provider. Shared Rust code and the provider protocol live in [connector-sdk](https://github.com/prokrust-ai/connector-sdk).
+Each connector, the SDK and Web API run releases in their own GitHub Actions history.
+This repository supplies the reusable workflows and tests. It has no manual publisher.
 
-## Release one provider
+## Promote a commit
 
-1. Review the provider's protected main commit and its successful CI run. Choose its next independent version, such as `1.6.0-rc.2`. Check existing source tags and [published charts](https://github.com/prokrust-ai/helm-charts). Never reuse a version for different content.
-2. Open [Build release](https://github.com/prokrust-ai/connector-releases/actions/workflows/build-release.yml) on main. Choose **verify**, the provider, its full 40-character SHA and the version without a leading v. Download the receipt. Verify mode checks publishing access and the delegated signatures in memory. It leaves the registry and charts unchanged.
-3. A release administrator creates the protected annotated `vVERSION` tag on that exact provider commit. Run **publish** with the same inputs. Both jobs recheck protected main. The publisher requires the matching tag. If a branch advances, review the new source before dispatching again.
-4. Check the final receipt, image index and both platform digests, signed chart digest and descriptor before upgrading an installation. Keep older proofs during rollout and rollback. An interrupted publication can resume from identical artifacts. Use **Re-run failed jobs** to keep the original build while it remains available. A conflicting registry tag or chart stops publication.
+Open a PR from the product’s `main` branch to `pre-release` for an RC or
+`release` for a stable release. Wait for CI on main, then create a merge commit.
+The promotion workflow checks the merged PR and the previous channel tip.
+It selects the merge’s second parent even if main advances. SVU 3.4.4 assigns
+the version. An explicit `release-bump: patch`, `minor` or `major` line in
+the merge message advances the last numeric version. A retry reuses the tag.
 
-## Trust and access
+The release App pushes an annotated tag to the selected source commit.
+Only the tag fires the publishing workflow. Connectors and Web API build
+and sign Linux AMD64 and ARM64 images, then publish a GitHub Release and
+a signed Helm chart with the same version. The SDK publishes a GitHub
+Release only. See [BUILD.md](BUILD.md) for cache, verification and retry details.
 
-Public pull requests run offline tests with read-only permissions. The [Linux AMD64 and ARM64 builds](BUILD.md) use only public source and dependencies. Both platform archives and the chart metadata are publicly downloadable for one day. A fresh publishing runner checks each artifact ID and SHA-256, then validates the source identity, chart files, image labels and OCI hashes. It never executes provider code.
+## Trust
 
-Only the protected dispatch workflow can request short-lived access to the production environment's release credentials. The connector delegate signs the AMD64 and ARM64 runtime manifests and their shared OCI index. Public trust data in `ci/` verifies that delegation. The [central chart workflow](https://github.com/prokrust-ai/helm-charts/blob/main/.github/workflows/publish.yaml) signs the Helm chart separately. Harbor access for pulling runtime images is unchanged.
+The calling repo grants the tag job read access and OIDC. Its short-lived
+App token can write contents in the calling repository only. Rulesets
+restrict creation of version tags to the App and prevent updates and deletion.
+The release workflow checks the bot identity, annotated tag, promotion and CI.
 
-The identity provider pins the reviewed workflow revision. After merging an automation change, the release administrator must authorize its exact main SHA before dispatching. Keep workflow and environment protection enabled. Never store signing credentials in the repository, artifacts, logs or GitHub secrets.
+Each protected environment has separate Secret Manager grants through OIDC.
+Builds can write only their own cache. Image jobs use the appropriate
+delegate and publisher on fresh runners. Chart jobs have image read access,
+chart publishing access and keyless signing. Only the GitHub Release job
+requests contents write. The signed public delegation is in `ci/trust.json`.
+Signing keys and App credentials stay out of GitHub secrets.
 
-Run `python3 -B -m unittest discover -s tests -v` with Python 3.12 or later and OpenSSL. See [BUILD.md](BUILD.md) for local builds.
+Call the workflows by full SemVer tag. Dependabot proposes updates weekly.
+Before adopting a new tag, review its resolved commit, signing identity and
+OIDC policy. Workflows check out their own code at the exact resolved commit.
+Historical tags and releases stay immutable.
 
 ## License
 

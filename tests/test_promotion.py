@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import promotion as p
+
+
+class PromotionTest(unittest.TestCase):
+    def setUp(self):
+        repo = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(repo.name)
+        p.git("init", "-q", "-b", "main")
+        p.git("config", "user.name", "Example")
+        p.git("config", "user.email", "example@example.com")
+        p.git("config", "commit.gpgsign", "false")
+        p.git("config", "tag.gpgsign", "false")
+        p.git("commit", "--allow-empty", "-m", "feat: initial release")
+        self.old = p.git("rev-parse", "HEAD")
+        p.git("branch", "pre-release")
+        self.repo = "prokrust-ai/connector-synthetic"
+        p.git("commit", "--allow-empty", "-m", "fix: resolve issue")
+        self.source = p.git("rev-parse", "HEAD")
+        p.git("switch", "-q", "pre-release")
+        p.git("merge", "--no-ff", "-m", "Promote main", "main")
+        self.merge = p.git("rev-parse", "HEAD")
+        p.git("update-ref", "refs/remotes/origin/pre-release", self.merge)
+        p.git("switch", "-q", "main")
+        p.git("commit", "--allow-empty", "-m", "feat: later push")
+        p.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.pr = dict(number=1, merge_commit_sha=self.merge, merged_at="2026-01-01",
+                       head=dict(ref="main", sha=self.source, repo=dict(full_name=self.repo)),
+                       base=dict(ref="pre-release"))
+        self.run_data = dict(head_sha=self.source, conclusion="success")
+        env = patch.dict(os.environ, GITHUB_REPOSITORY=self.repo, GITHUB_SHA=self.merge,
+                         GITHUB_EVENT_NAME="push", GITHUB_REF_PROTECTED="true",
+                         GITHUB_REF="refs/heads/pre-release", GITHUB_OUTPUT="out", GITHUB_EVENT_PATH="event",
+                         GITHUB_ACTOR_ID="1234", RELEASE_BOT_ID="1234")
+        env.start()
+        self.addCleanup(env.stop)
+        mock = patch.object(p, "api", side_effect=lambda path: [self.pr] if path.endswith("/pulls")
+                            else {"workflow_runs": [self.run_data]})
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def event(self, created=False):
+        Path("event").write_text(json.dumps(dict(ref=os.environ["GITHUB_REF"], before=self.old, created=created,
+                                                 deleted=False, forced=False)))
+
+    def test_requires_exact_parents_and_green_main(self):
+        self.assertEqual(p.promotion(self.merge, "pre-release", self.old)[0], self.source)
+        for sha, before in [(self.merge, self.source), (self.source, self.old)]:
+            with self.assertRaises(ValueError):
+                p.promotion(sha, "pre-release", before)
+        self.run_data["conclusion"] = "failure"
+        with self.assertRaises(ValueError):
+            p.promotion(self.merge, "pre-release")
+        self.run_data["conclusion"] = "success"
+        self.pr["head"]["repo"]["full_name"] = "fork/connector-synthetic"
+        with self.assertRaises(ValueError):
+            p.promotion(self.merge, "pre-release")
+
+    def test_tag_roundtrip_rejects_wrong_actor_or_source(self):
+        self.event()
+        tag = "v1.6.0-rc.3"
+        with patch.object(p, "allocate", return_value=(tag, True)):
+            p.main()
+        self.assertEqual(p.git("rev-parse", tag + "^{commit}"), self.source)
+        os.environ.update(GITHUB_REF="refs/tags/" + tag, GITHUB_SHA=self.source)
+        self.event(True)
+        p.main()
+        self.assertIn("version=1.6.0-rc.3", Path("out").read_text())
+        for change in [dict(GITHUB_SHA=self.merge), dict(GITHUB_ACTOR_ID="1"), dict(GITHUB_REF_PROTECTED="false")]:
+            with patch.dict(os.environ, **change), self.assertRaises(ValueError):
+                p.main()
+
+    def test_retry_and_backward_source(self):
+        p.git("tag", "v1.6.0-rc.2", self.source)
+        self.assertEqual(p.allocate("connector-synthetic", self.source, "pre-release", None), ("v1.6.0-rc.2", False))
+        with self.assertRaises(subprocess.CalledProcessError):
+            p.allocate("connector-synthetic", self.old, "pre-release", None)
+
+    @unittest.skipUnless(shutil.which("svu"), "requires SVU")
+    def test_svu_rc_stable_and_explicit_bump(self):
+        p.git("tag", "v1.6.0-rc.2", self.old)
+        for channel, bump, expected in [("pre-release", None, "v1.6.0-rc.3"), ("release", None, "v1.6.0"),
+                                        ("pre-release", "patch", "v1.6.1-rc.1"), ("release", "major", "v2.0.0")]:
+            self.assertEqual(p.allocate("connector-synthetic", self.source, channel, bump), (expected, True))
+
+    @unittest.skipUnless(shutil.which("svu"), "requires SVU")
+    def test_bootstrap(self):
+        for product, expected in [("web-api", "v0.37.0-rc.3"), ("connector-sdk", "v0.4.0-rc.3")]:
+            self.assertEqual(p.allocate(product, self.source, "pre-release", None), (expected, True))
+            p.git("tag", "--delete", p.BASELINES[product])
