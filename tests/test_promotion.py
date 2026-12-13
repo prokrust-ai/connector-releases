@@ -38,15 +38,16 @@ class PromotionTest(unittest.TestCase):
         self.pr = dict(number=1, merge_commit_sha=self.merge, merged_at="2026-01-01",
                        head=dict(ref="main", sha=self.source, repo=dict(full_name=self.repo)),
                        base=dict(ref="pre-release"))
-        self.run_data = dict(head_sha=self.source, conclusion="success")
+        self.main_pr = dict(merged_at="2026-01-01", merge_commit_sha=self.source,
+                            base=dict(ref="main", repo=dict(full_name=self.repo)))
         env = patch.dict(os.environ, GITHUB_REPOSITORY=self.repo, GITHUB_SHA=self.merge,
                          GITHUB_EVENT_NAME="push", GITHUB_REF_PROTECTED="true",
                          GITHUB_REF="refs/heads/pre-release", GITHUB_OUTPUT="out", GITHUB_EVENT_PATH="event",
                          GITHUB_ACTOR_ID="1234", RELEASE_BOT_ID="1234")
         env.start()
         self.addCleanup(env.stop)
-        mock = patch.object(p, "api", side_effect=lambda path: [self.pr] if path.endswith("/pulls")
-                            else {"workflow_runs": [self.run_data]})
+        responses = {f"commits/{self.merge}/pulls": [self.pr], f"commits/{self.source}/pulls": [self.main_pr]}
+        mock = patch.object(p, "api", side_effect=responses.__getitem__)
         mock.start()
         self.addCleanup(mock.stop)
 
@@ -54,15 +55,14 @@ class PromotionTest(unittest.TestCase):
         Path("event").write_text(json.dumps(dict(ref=os.environ["GITHUB_REF"], before=self.old, created=created,
                                                  deleted=False, forced=False)))
 
-    def test_requires_exact_parents_and_green_main(self):
+    def test_requires_exact_parents_and_merged_main_pr(self):
         self.assertEqual(p.promotion(self.merge, "pre-release", self.old)[0], self.source)
         for sha, before in [(self.merge, self.source), (self.source, self.old)]:
             with self.assertRaises(ValueError):
                 p.promotion(sha, "pre-release", before)
-        self.run_data["conclusion"] = "failure"
-        with self.assertRaises(ValueError):
-            p.promotion(self.merge, "pre-release")
-        self.run_data["conclusion"] = "success"
+        for change in (dict(merged_at=None), dict(merge_commit_sha=self.old), dict(base={"ref": "release"})):
+            with patch.dict(self.main_pr, change), self.assertRaisesRegex(ValueError, "merged main"):
+                p.promotion(self.merge, "pre-release")
         self.pr["head"]["repo"]["full_name"] = "fork/connector-synthetic"
         with self.assertRaises(ValueError):
             p.promotion(self.merge, "pre-release")

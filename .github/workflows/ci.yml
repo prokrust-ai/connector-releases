@@ -1,19 +1,35 @@
 name: CI
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
 
 permissions:
   contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # Always return the required check, even for documentation-only PRs.
+      - uses: dorny/paths-filter@v4.0.3
+        id: changes
+        with:
+          filters: |
+            release:
+              - 'ci/**'
+              - 'scripts/**'
+              - 'tests/**'
+              - '.github/workflows/**'
       - uses: actions/checkout@v7.0.1
+        if: steps.changes.outputs.release == 'true'
         with:
           persist-credentials: false
       - name: Test the build and release contracts without credentials
+        if: steps.changes.outputs.release == 'true'
         run: python3 -B -m unittest discover -s tests -v
