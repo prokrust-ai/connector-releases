@@ -49,6 +49,7 @@ jobs:
       - uses: google-github-actions/auth@v3.0.0
         if: steps.promote.outputs.tag != ''
         with:
+          project_id: prokrust-ci
           workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
       - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
         id: credentials

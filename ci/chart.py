@@ -16,7 +16,7 @@ from scripts.build_release import FILES, ORG, PROVIDERS, SDK, hex_sha, require
 
 HOST = "ar.prokrust.io"
 ISSUER = "https://token.actions.githubusercontent.com"
-SIGNER = f"https://github.com/{ORG}/connector-releases/.github/workflows/publish.yml@refs/tags/v1.0.0"
+SIGNER = f"https://github.com/{ORG}/connector-releases/.github/workflows/publish.yml@refs/tags/v1.0.1"
 
 
 def descriptor(src, record, output):

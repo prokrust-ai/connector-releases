@@ -90,6 +90,7 @@ jobs:
           persist-credentials: false
       - uses: google-github-actions/auth@v3.0.0
         with:
+          project_id: prokrust-ci
           workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
       - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
         id: credentials
@@ -163,6 +164,7 @@ jobs:
           path: ${{ runner.temp }}/download
       - uses: google-github-actions/auth@v3.0.0
         with:
+          project_id: prokrust-ci
           workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
       - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
         id: credentials
@@ -261,6 +263,7 @@ jobs:
         run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern '*.json' --dir "$RUNNER_TEMP/receipt"
       - uses: google-github-actions/auth@v3.0.0
         with:
+          project_id: prokrust-ci
           workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
       - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
         id: credentials
