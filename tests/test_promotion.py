@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -83,19 +82,33 @@ class PromotionTest(unittest.TestCase):
 
     def test_retry_and_backward_source(self):
         p.git("tag", "v1.6.0-rc.2", self.source)
-        self.assertEqual(p.allocate("connector-synthetic", self.source, "pre-release", None), ("v1.6.0-rc.2", False))
+        self.assertEqual(p.allocate(self.source, "pre-release", None), ("v1.6.0-rc.2", False))
         with self.assertRaises(subprocess.CalledProcessError):
-            p.allocate("connector-synthetic", self.old, "pre-release", None)
+            p.allocate(self.old, "pre-release", None)
 
-    @unittest.skipUnless(shutil.which("svu"), "requires SVU")
     def test_svu_rc_stable_and_explicit_bump(self):
         p.git("tag", "v1.6.0-rc.2", self.old)
         for channel, bump, expected in [("pre-release", None, "v1.6.0-rc.3"), ("release", None, "v1.6.0"),
                                         ("pre-release", "patch", "v1.6.1-rc.1"), ("release", "major", "v2.0.0")]:
-            self.assertEqual(p.allocate("connector-synthetic", self.source, channel, bump), (expected, True))
+            self.assertEqual(p.allocate(self.source, channel, bump), (expected, True))
 
-    @unittest.skipUnless(shutil.which("svu"), "requires SVU")
-    def test_bootstrap(self):
-        for product, expected in [("web-api", "v0.37.0-rc.3"), ("connector-sdk", "v0.4.0-rc.3")]:
-            self.assertEqual(p.allocate(product, self.source, "pre-release", None), (expected, True))
-            p.git("tag", "--delete", p.BASELINES[product])
+    def test_missing_history_does_not_seed_a_tag(self):
+        with self.assertRaisesRegex(ValueError, "Missing release history"):
+            p.allocate(self.source, "pre-release", None)
+        self.assertEqual(p.git("tag"), "")
+
+    def test_stable_sdk_uses_the_promoted_manifest(self):
+        Path("Cargo.toml").write_text('[package]\nversion = "1.6.0"\n')
+        p.git("add", "Cargo.toml")
+        p.git("commit", "-qm", "chore: prepare SDK")
+        source = p.git("rev-parse", "HEAD")
+        with patch.dict(os.environ, GITHUB_REPOSITORY="prokrust-ai/connector-sdk",
+                        GITHUB_REF="refs/heads/release"), patch.object(p, "promotion", return_value=(source, self.pr)):
+            self.event()
+            with patch.object(p, "allocate", return_value=("v1.6.1", True)):
+                with self.assertRaisesRegex(ValueError, "SDK manifest"):
+                    p.main()
+            self.assertEqual(p.git("tag"), "")
+            with patch.object(p, "allocate", return_value=("v1.6.0", True)):
+                p.main()
+            self.assertEqual(p.git("tag"), "v1.6.0")
