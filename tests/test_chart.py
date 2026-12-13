@@ -15,17 +15,18 @@ from ci import chart
 from ci.registry import canonical, digest
 
 
-RELEASE_REF = "prokrust-ai/connector-releases/.github/workflows/publish.yml@refs/tags/v1.0.4"
+RELEASE_REF = "prokrust-ai/github-workflows/.github/workflows/publish.yml@refs/tags/v1.0.5"
 
 
 class Charts(unittest.TestCase):
     def test_signer_follows_only_the_tagged_release_workflow(self):
-        for tag in ("v1.0.4", "v2.14.10"):
-            ref = RELEASE_REF.replace("v1.0.4", tag)
+        for tag in ("v1.0.5", "v2.14.10"):
+            ref = RELEASE_REF.replace("v1.0.5", tag)
             with patch.dict(os.environ, WORKFLOW_REF=ref):
                 self.assertEqual(chart.signer_identity(), "https://github.com/" + ref)
-        for ref in (RELEASE_REF.replace("prokrust-ai", "other"), RELEASE_REF.replace("publish", "promote"),
-                    RELEASE_REF.replace("tags", "heads"), RELEASE_REF + "/extra", RELEASE_REF.replace("v1.0.4", "v1")):
+        for ref in (RELEASE_REF.replace("github-workflows", "connector-releases"),
+                    RELEASE_REF.replace("prokrust-ai", "other"), RELEASE_REF.replace("publish", "promote"),
+                    RELEASE_REF.replace("tags", "heads"), RELEASE_REF + "/extra", RELEASE_REF.replace("v1.0.5", "v1")):
             with patch.dict(os.environ, WORKFLOW_REF=ref), self.assertRaises(ValueError):
                 chart.signer_identity()
 

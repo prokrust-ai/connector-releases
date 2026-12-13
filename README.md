@@ -1,6 +1,7 @@
 # Prokrust release workflows
 
 Each connector, the SDK and Web API run releases in their own GitHub Actions history.
+Both protocol repositories use the shared Buf publisher.
 This repository supplies the reusable workflows and tests. It has no manual publisher.
 
 ## Promote a commit

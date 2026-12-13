@@ -16,7 +16,7 @@ from scripts.build_release import FILES, ORG, PROVIDERS, SDK, hex_sha, require
 
 HOST = "ar.prokrust.io"
 ISSUER = "https://token.actions.githubusercontent.com"
-WORKFLOW = f"{ORG}/connector-releases/.github/workflows/publish.yml@refs/tags/"
+WORKFLOW = f"{ORG}/github-workflows/.github/workflows/publish.yml@refs/tags/"
 
 
 def signer_identity():
