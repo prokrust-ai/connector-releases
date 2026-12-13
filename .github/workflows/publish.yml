@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read
       pull-requests: read
     outputs:
       version: ${{ steps.tag.outputs.version }}
@@ -37,7 +36,7 @@ jobs:
           path: source
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify the App tag, promotion and main CI
+      - name: Verify the App tag and both merged pull requests
         id: tag
         working-directory: source
         env:

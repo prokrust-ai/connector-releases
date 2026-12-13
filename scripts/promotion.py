@@ -40,9 +40,12 @@ def promotion(merge, channel, before=None):
     pr, = [pr for pr in api(f"commits/{merge}/pulls") if pr["merged_at"] and pr["merge_commit_sha"] == merge
            and pr["base"]["ref"] == channel and pr["head"]["ref"] == "main" and pr["head"]["sha"] == source
            and pr["head"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"]]
-    runs = api(f"actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={source}")["workflow_runs"]
-    require(runs and runs[0]["conclusion"] == "success" and runs[0]["head_sha"] == source,
-            "Main CI must succeed on the promoted commit")
+    # Protected main enforces the required PR check, including its path selection.
+    # Ensure this exact commit landed by PR instead of requiring another build.
+    require(any(item["merged_at"] and item["merge_commit_sha"] == source
+                and item["base"]["ref"] == "main"
+                and item["base"]["repo"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
+                for item in api(f"commits/{source}/pulls")), "Expected a merged main pull request")
     return source, pr
 
 
