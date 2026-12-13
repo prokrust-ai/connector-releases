@@ -1,53 +1,65 @@
-# Building connector images
+# Build and publish a tagged product
 
-Use **Build release** on protected `main` in `prokrust-ai/connector-releases`.
-Select a provider, its full protected main SHA and a version such as
-`1.6.0-rc.2` without a leading `v`. The dispatcher and anyone rerunning a
-build need the Maintain or Admin role.
+The tag workflow checks out the product at the promoted commit. The
+version is the tag without its leading `v`. The image and chart jobs use
+the same commit and version. The SDK library has a separate release path.
 
-GitHub Actions builds Linux AMD64 and ARM64 in parallel on native runners.
-Each job checks the provider identity and CI result, builds the runtime and
-debug symbols, and checks the architecture of the connector executable.
-The symbols label identifies the matching runtime manifest. A separate
-unprivileged job assembles the chart from the same source and both manifest
-descriptors. Both chart roles pin one OCI index, ordered AMD64 then ARM64.
+## Native image builds
 
-## Local checks
+Use Docker Buildx with OCI directory export, Git and Python 3.12 or later.
+On native Linux AMD64 and ARM64 runners, set `ARCH` to `amd64` or
+`arm64`. Set `SRC` to the product checkout, `PRODUCT` to its repository
+name (for example `connector-synthetic` or `web-api`), `SOURCE` to the full
+Git SHA and `VERSION` to the release version. Use an empty directory for
+`OUT`. Run from this repository.
 
-Use Python 3.12 or later, Git, Helm 3.19 and Docker Buildx with OCI directory
-export. Run the tests from this repository.
+```sh
+python3 -I -B scripts/build_release.py --arch "$ARCH" --archive \
+  --source-dir "$SRC" "$PRODUCT" "$SOURCE" "$VERSION" "$OUT/$ARCH.tar.gz"
+```
+
+The command exports the commit to a disposable directory. It changes
+only the selected package version and its local lockfile entry. Docker
+runs Cargo with `--locked` and sets `PROKRUST_BUILD_VERSION`. Buildx Bake
+builds the runtime and debug symbols together. BuildKit uses a fixed epoch
+so a later commit can reuse dependency layers for the same toolchain,
+architecture and lock. Cargo keeps that same epoch for every crate. Both
+output layouts carry
+the source, version and original tagged dependency and toolchain hashes.
+The symbol manifest also identifies its runtime manifest.
+
+Local checks need no registry login. The protected build may import
+newline-separated Harbor references from `CACHE_FROM` and export a
+`mode=max` cache to `CACHE_TO`. Use the shared read-only dependency cache
+and the product's own architecture-specific cache. Give the build access
+only to caches. Keep signing and publication credentials off build runners.
+
+## Image and chart receipts
+
+A fresh publisher checks both archive hashes, the exact source and image
+labels, OCI descriptors and layer hashes. It checks each Linux executable's
+architecture, ELF build ID, debug link and matching debug data. It publishes
+and signs both runtime manifests, the two `VERSION-ARCH-symbols` manifests
+and the AMD64-first OCI image index.
+
+The GitHub Release carries `release.json`. Its `cargoLockSha256` is the hash
+of the tagged lockfile before the local version change. Connector releases
+also carry `descriptor.json`, `connection-v1.json` and `selector-v1.json`.
+
+The Helm job checks the image receipt, image signatures and tag again.
+It pins the verified index and connector descriptor in a temporary chart,
+sets `version` and `appVersion`, lints and renders the package. It normalizes
+archive timestamps so the same release can be retried. It pushes directly
+to `oci://ar.prokrust.io/charts`, signs the immutable digest with Cosign and
+verifies the workflow identity, product, tag and receipt annotations.
+`chart.json` records the OCI digest and archive SHA-256. Retry a failed
+chart job with the same GitHub Release assets. A content conflict stops
+publication and requires a new version.
+
+## Offline tests
+
+Use Python 3.12 or later, Git and OpenSSL.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
 ```
-
-Set `SOURCE` and `VERSION` as above and `ARCH` to `amd64` or `arm64` on the
-corresponding Linux host. Use a new directory outside the checkout for
-`OUTPUT`. No registry login is required.
-
-```sh
-python3 -I -B scripts/build_release.py --arch "$ARCH" synthetic "$SOURCE" "$VERSION" "$OUTPUT/$ARCH" > "$OUTPUT/$ARCH.json"
-```
-
-After copying both JSON summaries to the same output directory, build the
-chart and release metadata.
-
-```sh
-AMD64="$(cat "$OUTPUT/amd64.json")" ARM64="$(cat "$OUTPUT/arm64.json")" \
-  python3 -I -B scripts/build_release.py --assemble synthetic "$SOURCE" "$VERSION" "$OUTPUT/metadata"
-```
-
-## Handoff
-
-Use `--archive` with a new `.tar.gz` destination to package a job's output.
-Each architecture archive contains a runtime and a symbols OCI layout.
-The metadata archive contains the prepared chart, descriptor, schemas
-and a version 2 release record with the source, SDK revision, input hashes,
-index digest and both runtime and symbol digests under `platforms`.
-
-All three unsigned archives are public for one day. The isolated publisher
-downloads the exact artifact IDs, checks each archive SHA-256, rebuilds the
-index from the validated platform records and checks the chart against the
-source before requesting release credentials. It never runs provider code.
-Debug symbols use separate `VERSION-amd64-symbols` and `VERSION-arm64-symbols`
-tags. Keep credentials and private data out of the build.

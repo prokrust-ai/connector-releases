@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Release a checked public connector without running its code in this job."""
-import base64
+"""Publish checked release images or a chart from the same protected tag."""
+
+import argparse
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -8,65 +9,29 @@ import shutil
 import sys
 import tarfile
 import tempfile
-import urllib.parse
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci import chart, registry
-from ci.registry import require
 from scripts import build_release as build
+from scripts.build_release import require
 
-REPOSITORY = "prokrust-ai/connector-releases"
-WORKFLOW = REPOSITORY + "/.github/workflows/build-release.yml@refs/heads/main"
 LIMIT = 1536 << 20
 
 
-def identity():
+def identity(name, source, version):
+    build.validate(name, source, version)
     expected = {
-        "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_REPOSITORY": REPOSITORY,
-        "GITHUB_REPOSITORY_ID": "1494293567",
-        "GITHUB_REPOSITORY_OWNER_ID": "352750190",
-        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REPOSITORY": f"{build.ORG}/{name}",
+        "GITHUB_SHA": source,
+        "GITHUB_REF": "refs/tags/v" + version,
         "GITHUB_REF_PROTECTED": "true",
-        "GITHUB_WORKFLOW_REF": WORKFLOW,
-        "RUNNER_ENVIRONMENT": "github-hosted",
     }
-    require(all(os.environ.get(k) == v for k, v in expected.items()), "Untrusted release job")
-    head = build.public_api("connector-releases/branches/main")
-    require(head["protected"] and head["commit"]["sha"] == os.environ["GITHUB_SHA"], "Release branch advanced")
+    require(all(os.getenv(key) == value for key, value in expected.items())
+            and build.SHA.fullmatch(os.environ["WORKFLOW_COMMIT"]), "Unexpected tag or release workflow")
 
 
-def token():
-    """Exchange the job's OIDC token for short-lived direct Secret Manager access."""
-    target = os.environ["FEDERATION_PROVIDER"]
-    require(re.fullmatch(r"projects/[0-9]+/locations/global/workloadIdentityPools/connector-releases/providers/github",
-                         target), "Wrong workload identity provider")
-    audience = "//iam.googleapis.com/" + target
-    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-    parts = urllib.parse.urlsplit(url)
-    require(parts.scheme == "https" and parts.hostname.endswith(".actions.githubusercontent.com"),
-            "Unexpected OIDC endpoint")
-    separator = "&" if "?" in url else "?"
-    _, data, _ = registry.call(url + separator + urllib.parse.urlencode({"audience": "https:" + audience}),
-                               headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
-    payload = {"audience": audience, "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
-               "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
-               "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
-               "subjectToken": registry.decode(data)["value"], "scope": "https://www.googleapis.com/auth/cloud-platform"}
-    _, reply, _ = registry.call("https://sts.googleapis.com/v1/token", "POST", {"Content-Type": "application/json"},
-                                registry.canonical(payload))
-    return registry.decode(reply)["access_token"]
-
-
-def secret(access, name, version="latest"):
-    project = os.environ["FEDERATION_PROVIDER"].split("/")[1]
-    url = f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/{name}/versions/{version}:access"
-    _, raw, _ = registry.call(url, headers={"Authorization": "Bearer " + access})
-    return base64.b64decode(registry.decode(raw)["payload"]["data"], validate=True)
-
-
-def extract(path, destination, expected, *, platform=False):
+def extract(path, destination, expected):
     """Check the build digest, then accept only bounded, unique, regular files."""
     require(registry.HEX.fullmatch(expected) and path.is_file() and not path.is_symlink()
             and 0 < path.stat().st_size <= LIMIT and build.hex_sha(path) == expected,
@@ -85,12 +50,8 @@ def extract(path, destination, expected, *, platform=False):
                     and name not in seen and len(seen) < 192 and 0 <= entry.size <= LIMIT and size <= LIMIT,
                     "Invalid release archive entry")
             seen.add(name)
-            if platform:
-                require(re.fullmatch(r"(runtime|symbols)/(index\.json|oci-layout|blobs/sha256/[0-9a-f]{64})", name),
-                        "Unexpected platform file")
-            else:
-                require(name in {"release.json", *build.FILES} or name.startswith("chart/"),
-                        "Unexpected release file")
+            require(re.fullmatch(r"(runtime|symbols)/(index\.json|oci-layout|blobs/sha256/[0-9a-f]{64})", name),
+                    "Unexpected platform file")
             if "/blobs/sha256/" not in name:
                 require(entry.size <= registry.MAX_JSON, "Oversized release metadata")
             target = destination / relative
@@ -100,81 +61,87 @@ def extract(path, destination, expected, *, platform=False):
             require(target.stat().st_size == entry.size, "Truncated artifact")
 
 
-def check_tag(slug, source, version):
-    repo = "connector-" + slug
-    tag = build.public_api(repo + "/git/ref/tags/v" + version)
-    require(tag["ref"] == "refs/tags/v" + version, "Incorrect version tag")
-    ref = tag["object"]
-    if ref["type"] == "tag":
-        require(build.SHA.fullmatch(ref["sha"]), "Invalid tag")
-        annotation = build.public_api(repo + "/git/tags/" + ref["sha"])
-        require(annotation["tag"] == "v" + version and annotation["sha"] == ref["sha"], "Tag identity mismatch")
-        ref = annotation["object"]
-    require(ref["type"] == "commit" and ref["sha"] == source, "Release tag is not at the approved commit")
+def read_platform(root):
+    def leaf(role):
+        index = registry.decode((root / role / "index.json").read_bytes())
+        item, = index["manifests"]
+        return item
+    runtime = leaf("runtime")
+    return {"digest": runtime["digest"], "size": runtime["size"], "symbolsDigest": leaf("symbols")["digest"]}
 
 
-def validate(root, slug, source, version):
-    record = registry.decode((root / "release.json").read_bytes())
-    require(set(record) == {"schemaVersion", "name", "repository", "sourceCommit", "version", "sdkCommit",
-                            "image", "platforms", "descriptorDigest", "cargoLockSha256",
-                            "rustToolchainSha256"} and record["schemaVersion"] == 2
-            and record["name"] == "connector-" + slug and record["sourceCommit"] == source
-            and record["version"] == version and record["repository"] == "https://github.com/prokrust-ai/connector-" + slug
-            and registry.digest((root / "descriptor.json").read_bytes()) == record["descriptorDigest"],
-            "Release does not match dispatch inputs")
-    for path, field in [("Cargo.lock", "cargoLockSha256"), ("rust-toolchain.toml", "rustToolchainSha256")]:
-        link = f"https://raw.githubusercontent.com/prokrust-ai/connector-{slug}/{source}/{path}"
-        _, data, _ = registry.call(link)
-        require(record[field] == registry.digest(data)[7:], "Provider toolchain or dependency mismatch")
-    images = registry.layouts(root, record)
-    chart.validate(root, record)
-    return record, images
+def receipt(src, info, platforms, run_id, assets):
+    index = build.image_index(platforms)
+    name = info["name"]
+    record = dict(info, schemaVersion=2, platforms=platforms,
+                  image=build.REGISTRY + name + "@" + registry.digest(index),
+                  signingKeyId=registry.key_id(name), workflowCommit=os.environ["WORKFLOW_COMMIT"], runId=run_id)
+    if name in build.PROVIDERS:
+        record["descriptorDigest"] = chart.descriptor(src, record, assets)
+    (assets / "release.json").write_bytes(registry.canonical(record) + b"\n")
+    return record
+
+
+def credential(path):
+    return registry.decode(Path(path).read_bytes())
+
+
+def publish_images(src, info, download, output, temp):
+    platforms = {}
+    for arch in build.ARCHES:
+        extract(download / f"{arch}.tar.gz", temp / arch, os.environ[arch.upper() + "_SHA256"])
+        platforms[arch] = read_platform(temp / arch)
+    assets = temp / "assets"
+    assets.mkdir()
+    record = receipt(src, info, platforms, os.environ["GITHUB_RUN_ID"], assets)
+    images = registry.layouts(temp, record)
+    auth = credential(os.environ["HARBOR_AUTH_FILE"])
+    target = registry.Registry(record["name"], auth)
+    target.publish(record, images, Path(os.environ["SIGNING_KEY_FILE"]).read_bytes())
+    for asset in assets.iterdir():
+        shutil.copyfile(asset, output / asset.name)
+
+
+def publish_chart(src, info, download, output, temp):
+    raw = (download / "release.json").read_bytes()
+    saved = registry.decode(raw)
+    require(re.fullmatch(r"[1-9][0-9]*", saved["runId"]), "Invalid build run")
+    expected = temp / "expected"
+    expected.mkdir()
+    record = receipt(src, info, saved["platforms"], saved["runId"], expected)
+    require(raw == (expected / "release.json").read_bytes(), "Release receipt does not match the tagged source")
+    if info["name"] in build.PROVIDERS:
+        for name in build.FILES:
+            require((download / name).read_bytes() == (expected / name).read_bytes(),
+                    "Provider assets differ from the released image")
+    auth = credential(os.environ.get("IMAGE_AUTH_FILE", os.environ["HARBOR_AUTH_FILE"]))
+    registry.Registry(info["name"], auth, readonly=True).verify_images(record)
+    archive = chart.package(src, record, expected, temp)
+    result = chart.publish(archive, record, registry.digest(raw)[7:], credential(os.environ["HARBOR_AUTH_FILE"]))
+    (output / "chart.json").write_bytes(registry.canonical(result) + b"\n")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=["images", "chart"])
+    parser.add_argument("product", choices=sorted(build.PRODUCTS))
+    parser.add_argument("source")
+    parser.add_argument("version")
+    parser.add_argument("checkout", type=Path)
+    parser.add_argument("download", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
     os.umask(0o077)
-    slug, source, version = [os.environ[k] for k in ("PROVIDER", "SOURCE", "VERSION")]
-    build.validate(slug, source, version)
-    mode = os.environ["MODE"]
-    require(mode in ("verify", "publish"), "Invalid dispatch mode")
-    dry = mode == "verify"
-    identity()
-    build.verify_provider(slug, source)
-    if not dry:
-        check_tag(slug, source, version)
-    print("Validated publisher and provider identities", flush=True)
-    temp = Path(os.environ["RUNNER_TEMP"])
-    with tempfile.TemporaryDirectory(dir=temp) as work:
-        scratch = Path(work)
-        root = scratch / "unpacked"
-        download = temp / "download"
-        extract(download / "metadata.tar.gz", root, os.environ["METADATA_SHA256"])
-        for arch in build.ARCHES:
-            extract(download / f"{arch}.tar.gz", root / arch, os.environ[arch.upper() + "_SHA256"], platform=True)
-        record, images = validate(root, slug, source, version)
-        print("Verified image layouts, chart, descriptor and schema hashes", flush=True)
-        access = token()
-        app = secret(access, "ci-github-chart-exporter")
-        chart_info = chart.publish(root, record, app, dry_run=True)
-        auth = registry.decode(secret(access, "ci-" + record["name"] + "-final-harbor-publisher"))
-        target = registry.Registry(record["name"], auth, dry)
-        print("Verified chart export and registry access", flush=True)
-        identity()
-        build.verify_provider(slug, source)
-        if not dry:
-            check_tag(slug, source, version)
-        target.publish(record, images, secret(access, "prokrust-release-connector-private-key", "1"))
-        print("Verified delegated signatures on AMD64 and ARM64 manifests and the index", flush=True)
-        if not dry:
-            chart_info = chart.publish(root, record, app, dry_run=False)
-        result = dict(record, chart=chart_info, signingKeyId=registry.KEY_ID, mode=mode,
-                      workflowCommit=os.environ["GITHUB_SHA"], runId=os.environ["GITHUB_RUN_ID"])
-        output = temp / "receipt"
-        output.mkdir()
-        (output / "release.json").write_bytes(registry.canonical(result) + b"\n")
-        for file in build.FILES:
-            shutil.copyfile(root / file, output / file)
-        print("Verified", result["image"], "for", version, mode, flush=True)
+    identity(args.product, args.source, args.version)
+    with tempfile.TemporaryDirectory() as directory:
+        temp = Path(directory)
+        src = temp / "source"
+        build.snapshot(args.checkout, args.source, src)
+        info = build.inputs(src, args.product, args.source, args.version)
+        args.output.mkdir(exist_ok=True)
+        require(not any(args.output.iterdir()), "Use an empty receipt directory")
+        stage = publish_images if args.stage == "images" else publish_chart
+        stage(src, info, args.download, args.output, temp)
 
 
 if __name__ == "__main__":

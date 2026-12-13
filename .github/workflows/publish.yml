@@ -1,0 +1,293 @@
+name: Publish tagged source
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.repository }}-${{ github.ref }}
+  queue: max
+
+env:
+  PRODUCT: ${{ github.event.repository.name }}
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref_protected && github.repository_owner == 'prokrust-ai'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      released: ${{ steps.tag.outputs.released }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the App tag, promotion and main CI
+        id: tag
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BOT_ID: ${{ vars.RELEASE_BOT_ID }}
+        run: |
+          set -euo pipefail
+          python3 -I -B ../tooling/scripts/promotion.py
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease > "$RUNNER_TEMP/status"; then
+            jq -e --arg tag "$GITHUB_REF_NAME" '(.isDraft == false) and (.isPrerelease == ($tag | contains("-rc.")))' "$RUNNER_TEMP/status"
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: verify
+    if: github.event.repository.name != 'connector-sdk' && needs.verify.outputs.released != 'true'
+    environment: build-cache
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    outputs:
+      amd64_id: ${{ steps.handoff.outputs.amd64_id }}
+      arm64_id: ${{ steps.handoff.outputs.arm64_id }}
+      amd64_sha256: ${{ steps.handoff.outputs.amd64_sha256 }}
+      arm64_sha256: ${{ steps.handoff.outputs.arm64_sha256 }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: google-github-actions/auth@v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
+      - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        id: credentials
+        with:
+          secrets: |-
+            cache:prokrust-ci/ci-${{ env.PRODUCT }}-cache
+      - name: Log in to the isolated build cache
+        env:
+          CACHE_AUTH: ${{ steps.credentials.outputs.cache }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          jq -er .password <<< "$CACHE_AUTH" | docker login ar.prokrust.io -u "$(jq -er .username <<< "$CACHE_AUTH")" --password-stdin
+      - name: Build runtime and matching symbols
+        env:
+          CACHE_FROM: |-
+            ar.prokrust.io/ci-public-cache/rust:1.97.1-${{ matrix.arch }}
+            ar.prokrust.io/ci-cache-${{ env.PRODUCT }}/build:${{ matrix.arch }}
+          CACHE_TO: ar.prokrust.io/ci-cache-${{ env.PRODUCT }}/build:${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker buildx create --driver docker-container --use --bootstrap
+          python3 -I -B tooling/scripts/build_release.py --arch "$ARCH" --archive \
+            --source-dir source "$PRODUCT" "$GITHUB_SHA" "$VERSION" "$RUNNER_TEMP/$ARCH.tar.gz"
+      - uses: actions/upload-artifact@v7.0.2
+        id: upload
+        with:
+          name: platform-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Record the exact platform artifact
+        id: handoff
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          digest=$(sha256sum "$RUNNER_TEMP/$ARCH.tar.gz")
+          echo "${ARCH}_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "${ARCH}_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+
+  images:
+    needs: [verify, build]
+    environment: images
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      receipt: ${{ steps.receipt.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.amd64_id }},${{ needs.build.outputs.arm64_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/download
+      - uses: google-github-actions/auth@v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
+      - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        id: credentials
+        with:
+          secrets: |-
+            harbor:prokrust-ci/ci-${{ env.PRODUCT }}-final-harbor-publisher
+            signer:prokrust-ci/prokrust-release-${{ env.PRODUCT == 'web-api' && 'web-api' || 'connector' }}-private-key
+      - name: Verify, sign and publish the two platforms, symbols and index
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          WORKFLOW_COMMIT: ${{ job.workflow_sha }}
+          AMD64_SHA256: ${{ needs.build.outputs.amd64_sha256 }}
+          ARM64_SHA256: ${{ needs.build.outputs.arm64_sha256 }}
+          AUTH: ${{ steps.credentials.outputs.harbor }}
+          SIGNER: ${{ steps.credentials.outputs.signer }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export HARBOR_AUTH_FILE="$RUNNER_TEMP/harbor" SIGNING_KEY_FILE="$RUNNER_TEMP/key"
+          trap 'rm -f "$HARBOR_AUTH_FILE" "$SIGNING_KEY_FILE"' EXIT
+          printf '%s' "$AUTH" > "$HARBOR_AUTH_FILE"
+          printf '%s' "$SIGNER" > "$SIGNING_KEY_FILE"
+          unset AUTH SIGNER
+          python3 -I -B tooling/ci/publish.py images "$PRODUCT" "$GITHUB_SHA" "$VERSION" \
+            source "$RUNNER_TEMP/download" "$RUNNER_TEMP/receipt"
+      - uses: actions/upload-artifact@v7.0.2
+        id: receipt
+        with:
+          name: receipt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt/*.json
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [verify, images]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.released != 'true' &&
+      (github.event.repository.name == 'connector-sdk' || needs.images.result == 'success')
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        if: env.PRODUCT != 'connector-sdk'
+        with:
+          artifact-ids: ${{ needs.images.outputs.receipt }}
+          merge-multiple: true
+          path: receipt
+      - name: Create the GitHub Release on the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes)
+          if [[ $GITHUB_REF_NAME == *-rc.* ]]; then args+=(--prerelease); fi
+          if [[ $PRODUCT != connector-sdk ]]; then
+            test -s receipt/release.json
+            args+=(receipt/*.json)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
+
+  chart:
+    needs: [verify, release]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && github.event.repository.name != 'connector-sdk' &&
+      (needs.release.result == 'success' || needs.verify.outputs.released == 'true')
+    environment: charts
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v3.19.0
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Download the published image receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern '*.json' --dir "$RUNNER_TEMP/receipt"
+      - uses: google-github-actions/auth@v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
+      - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        id: credentials
+        with:
+          secrets: |-
+            chart:prokrust-ci/ci-${{ env.PRODUCT }}-chart-publisher
+            reader:prokrust-ci/ci-harbor-reader
+      - name: Package the tagged chart at the image version, publish, sign and verify
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          WORKFLOW_COMMIT: ${{ job.workflow_sha }}
+          AUTH: ${{ steps.credentials.outputs.chart }}
+          READER: ${{ steps.credentials.outputs.reader }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export HARBOR_AUTH_FILE="$RUNNER_TEMP/charts" IMAGE_AUTH_FILE="$RUNNER_TEMP/images"
+          trap 'rm -f "$HARBOR_AUTH_FILE" "$IMAGE_AUTH_FILE"' EXIT
+          printf '%s' "$AUTH" > "$HARBOR_AUTH_FILE"
+          printf '%s' "$READER" > "$IMAGE_AUTH_FILE"
+          unset AUTH READER
+          python3 -I -B tooling/ci/publish.py chart "$PRODUCT" "$GITHUB_SHA" "$VERSION" \
+            source "$RUNNER_TEMP/receipt" "$RUNNER_TEMP/result"
+          cat "$RUNNER_TEMP/result/chart.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: chart-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/result/chart.json
+          if-no-files-found: error
+          retention-days: 90

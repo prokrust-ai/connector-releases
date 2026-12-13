@@ -1,32 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build an unsigned, content-addressed connector candidate from public source."""
+"""Build an unsigned, content-addressed release from a tagged checkout."""
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import tomllib
-import urllib.request
+import zlib
 
-PROVIDERS = {
-    "synthetic": 1494093232,
-    "gcs": 1494093285,
-    "bigquery": 1494093337,
-    "s3": 1494093401,
-    "iceberg": 1494093451,
-    "paimon": 1494093506,
-}
+PROVIDERS = {"connector-" + slug for slug in ("synthetic", "gcs", "s3", "bigquery", "iceberg", "paimon")}
+PRODUCTS = PROVIDERS | {"web-api"}
 ORG = "prokrust-ai"
 SDK = f"https://github.com/{ORG}/connector-sdk"
 SHA = re.compile(r"[0-9a-f]{40}")
-VERSION = re.compile(r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?")
+VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})(?:-rc\.[1-9][0-9]{0,8})?")
 INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
@@ -58,54 +54,99 @@ def run(*args, cwd=None):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
-def validate(slug, source, version):
-    require(slug in PROVIDERS, "Unknown provider")
+def validate(name, source, version):
+    require(name in PRODUCTS, "Unknown product")
     require(SHA.fullmatch(source) and source != "0" * 40, "Use a full lowercase Git commit SHA")
-    require(
-        VERSION.fullmatch(version) and all(len(f"{version}-{arch}-symbols") <= 128 for arch in ARCHES),
-        "Expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rc.N with positive major and RC number",
-    )
+    require(VERSION.fullmatch(version) and (name == "web-api" or not version.startswith("0.")),
+            "Expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rc.N")
 
 
-def build_layout(src, destination, version, labels, arch, runtime=None):
-    require(arch in ARCHES, "Unsupported platform")
-    target = "debug-symbols" if runtime else "runtime"
-    if runtime:
-        labels = {
-            **labels,
-            "io.prokrust.artifact.kind": "debug-symbols",
-            "io.prokrust.runtime.digest": runtime,
-        }
-    epoch = run("git", "show", "-s", "--format=%ct", "HEAD", cwd=src)
-    require(epoch.isdecimal(), "Missing source date")
-    options = [option for key, value in labels.items() for option in ("--label", key + "=" + value)]
-    subprocess.run(
-        [
-            "docker",
-            "buildx",
-            "build",
-            "--platform",
-            f"linux/{arch}",
-            "--target",
-            target,
-            "--build-arg",
-            "PROKRUST_BUILD_VERSION=" + version,
-            "--build-arg",
-            "SOURCE_DATE_EPOCH=" + epoch,
-            "--provenance=false",
-            "--sbom=false",
-            *options,
-            "--output",
-            f"type=oci,tar=false,oci-mediatypes=true,rewrite-timestamp=true,dest={destination}",
-            ".",
-        ],
-        cwd=src,
-        check=True,
-    )
-    return finalize_layout(destination, labels, arch)
+def snapshot(checkout, source, destination):
+    """Read only tracked, regular files from the selected Git object."""
+    require(run("git", "rev-parse", "HEAD", cwd=checkout) == source, "Wrong tagged source")
+    files = run("git", "ls-tree", "-rz", source, cwd=checkout).split("\0")
+    require(all(f.startswith(("100644 blob ", "100755 blob ")) for f in files if f),
+            "Release source includes links or submodules")
+    data = subprocess.check_output(["git", "archive", "--format=tar", source], cwd=checkout)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        archive.extractall(destination, filter="data")
 
 
-def finalize_layout(directory, labels, arch):
+def version_cargo(src, name, version):
+    """Change only the product package and its local lock entry. Docker runs Cargo --locked."""
+    manifest, lock = src / "Cargo.toml", src / "Cargo.lock"
+    package = "prokrust-" + name
+    section = "workspace.package" if name == "web-api" else "package"
+    cargo = tomllib.loads(manifest.read_text())
+    if name == "web-api":
+        app = tomllib.loads((src / "crates/web-api/Cargo.toml").read_text())["package"]
+        require(app["name"] == package and app["version"] == {"workspace": True}, "Wrong Web API package")
+        selected = cargo["workspace"]["package"]
+    else:
+        selected = cargo["package"]
+        require(selected["name"] == package, "Wrong connector package")
+    old = selected["version"]
+    selected["version"] = version
+    before, header, rest = manifest.read_text().partition("[" + section + "]")
+    manifest.write_text(before + header + rest.replace(f'version = "{old}"', f'version = "{version}"', 1))
+    require(tomllib.loads(manifest.read_text()) == cargo, "Unexpected Cargo manifest change")
+
+    locked = tomllib.loads(lock.read_text())
+    entry, = (p for p in locked["package"] if p["name"] == package and "source" not in p)
+    require(entry["version"] == old, "Stale product lockfile")
+    entry["version"] = version
+    prefix = f'[[package]]\nname = "{package}"\nversion = '
+    lock.write_text(lock.read_text().replace(prefix + f'"{old}"', prefix + f'"{version}"', 1))
+    require(tomllib.loads(lock.read_text()) == locked, "Unexpected Cargo dependency change")
+
+
+def inputs(src, name, source, version):
+    validate(name, source, version)
+    info = {"name": name, "sourceCommit": source, "version": version,
+            "repository": f"https://github.com/{ORG}/{name}",
+            "cargoLockSha256": hex_sha(src / "Cargo.lock"),
+            "rustToolchainSha256": hex_sha(src / "rust-toolchain.toml")}
+    version_cargo(src, name, version)
+    if name in PROVIDERS:
+        info["sdkCommit"] = sdk_pin(src)
+    return info
+
+
+def labels(info):
+    return {"org.opencontainers.image.source": info["repository"],
+            "org.opencontainers.image.revision": info["sourceCommit"],
+            "org.opencontainers.image.version": info["version"],
+            "io.prokrust.cargo-lock.sha256": info["cargoLockSha256"],
+            "io.prokrust.toolchain.sha256": info["rustToolchainSha256"]}
+
+
+def bake(info, arch):
+    """One solve for both outputs. Only the product's own cache is writable."""
+    name = info["name"]
+    own = f"ar.prokrust.io/ci-cache-{name}/build:{arch}"
+    shared = "ar.prokrust.io/ci-public-cache/"
+    reads = os.environ.get("CACHE_FROM", "").splitlines()
+    write = os.environ.get("CACHE_TO", "")
+    require(not write or write == own, "Unexpected cache destination")
+    require(all(ref == own or re.fullmatch(re.escape(shared) + r"[a-z0-9.-]+:[a-zA-Z0-9_.-]+-" + arch, ref)
+                for ref in reads), "Unexpected cache source")
+    spec = {"context": "source", "platforms": ["linux/" + arch],
+            # A changing BuildKit epoch invalidates WORKDIR and every following dependency layer.
+            "args": {"PROKRUST_BUILD_VERSION": info["version"], "SOURCE_DATE_EPOCH": "0"},
+            "cache-from": [{"type": "registry", "ref": ref} for ref in reads],
+            "labels": labels(info)}
+    targets = {}
+    for role, stage in (("runtime", "web-api" if name == "web-api" else "runtime"), ("symbols", "debug-symbols")):
+        targets[role] = dict(spec, target=stage, output=[{
+            "type": "oci", "tar": "false", "oci-mediatypes": "true", "rewrite-timestamp": "true",
+            "dest": "output/" + role}])
+    if write:
+        targets["runtime"]["cache-to"] = [{"type": "registry", "ref": write, "mode": "max"}]
+    targets["symbols"]["labels"] = {**spec["labels"], "io.prokrust.artifact.kind": "debug-symbols"}
+    return {"target": targets}
+
+
+def finalize_layout(directory, labels, arch, runtime=None):
     """Keep exactly one platform and only the blobs reachable from that manifest."""
 
     def read(descriptor, media_type):
@@ -156,34 +197,69 @@ def finalize_layout(directory, labels, arch):
         and {p for p in directory.rglob("*") if not p.is_dir()} == expected,
         "Unexpected OCI files",
     )
+    if runtime:
+        # Bake exports both targets concurrently. Bind the symbol config after the runtime digest exists.
+        def replace(descriptor, value):
+            path = blobs / descriptor["digest"][7:]
+            data = compact(value)
+            sha = hashlib.sha256(data).hexdigest()
+            if path.name != sha:
+                (blobs / sha).write_bytes(data)
+                path.unlink()
+            descriptor.update(digest="sha256:" + sha, size=len(data))
+
+        config["config"]["Labels"]["io.prokrust.runtime.digest"] = runtime
+        replace(manifest["config"], config)
+        replace(leaf, manifest)
     # Drop transient exporter annotations before computing the published index digest.
     entry = {key: leaf[key] for key in ("mediaType", "digest", "size", "platform")}
     index.write_bytes(compact({"schemaVersion": 2, "mediaType": INDEX, "manifests": [entry]}))
     return entry
 
 
-def check_binary(directory, entry):
-    """Check the newest connector executable, allowing later layers such as licenses."""
-    blobs = directory / "blobs/sha256"
-    manifest = json.loads((blobs / entry["digest"][7:]).read_bytes())
-    target = "usr/local/bin/connector"
-    for layer in reversed(manifest["layers"]):
-        with tarfile.open(blobs / layer["digest"][7:], "r:gz") as archive:
-            # These scratch images only COPY files. Never fall back through a
-            # whiteout to an executable that the runtime cannot see.
-            require(not any(Path(m.name).name.startswith(".wh.") for m in archive), "Unexpected whiteout")
-            try:
-                binary = archive.getmember(target)
-            except KeyError:
-                continue
-            require(binary.isfile() and binary.mode & 0o111, "Invalid connector executable")
-            header = archive.extractfile(binary).read(20)
-            break
-    else:
-        raise ValueError("Missing connector executable")
-    machine = {"amd64": 62, "arm64": 183}[entry["platform"]["architecture"]]
-    require(len(header) == 20 and header[:6] == b"\x7fELF\x02\x01"
-            and int.from_bytes(header[18:20], "little") == machine, "Wrong connector ELF architecture")
+def check_binaries(root, name, arch):
+    """Check the actual ELF files without executing or unpacking the layers."""
+    binary = "usr/local/bin/" + ("prokrust-web-api" if name == "web-api" else "connector")
+    stem = "prokrust-" + name
+    files = {}
+    for role in ("runtime", "symbols"):
+        base = root / role
+        blobs = base / "blobs/sha256"
+        entry, = json.loads((base / "index.json").read_bytes())["manifests"]
+        manifest = json.loads((blobs / entry["digest"][7:]).read_bytes())
+        for layer in manifest["layers"]:
+            with tarfile.open(blobs / layer["digest"][7:], "r|gz") as archive:
+                for item in archive:
+                    path = item.name
+                    require(not Path(path).name.startswith(".wh.") and ".." not in Path(path).parts
+                            and (item.isfile() or item.isdir()), "Unexpected file in scratch image")
+                    if item.isdir():
+                        continue
+                    if (role == "runtime" and path == binary) or (role == "symbols" and
+                            (path == stem + ".json" or path.endswith(".debug"))):
+                        require(path not in files and len(files) < 3 and item.size <= 512 << 20,
+                                "Unexpected executable or symbol data")
+                        require(path != binary or item.mode & 0o111, "Runtime is not executable")
+                        files[path] = archive.extractfile(item).read()
+
+    require(binary in files and stem + ".json" in files, "Missing runtime or debug metadata")
+    info = json.loads(files[stem + ".json"])
+    build_id = info["buildId"]
+    require(re.fullmatch("[0-9a-f]{40}", build_id) and info["schemaVersion"] == 1
+            and info["name"] == stem and info["linkage"] == "static", "Invalid debug metadata")
+    debug = f".build-id/{build_id[:2]}/{build_id[2:]}.debug"
+    require(info["debugPath"] == debug and debug in files, "Missing matching debug symbols")
+    for path, kind in ((binary, "binary"), (debug, "debug")):
+        data = files[path]
+        machine = {"amd64": 62, "arm64": 183}[arch]
+        require(data[:6] == b"\x7fELF\x02\x01" and int.from_bytes(data[18:20], "little") == machine,
+                "Wrong ELF architecture")
+        require(bytes.fromhex("040000001400000003000000474e5500" + build_id) in data
+                and hashlib.sha256(data).hexdigest() == info[kind + "Sha256"]
+                and len(data) == info[kind + "Bytes"], "Debug symbol binding mismatch")
+    link = Path(debug).name.encode() + b"\0"
+    link += b"\0" * (-len(link) % 4) + zlib.crc32(files[debug]).to_bytes(4, "little")
+    require(link in files[binary], "Mismatched GNU debug link")
 
 
 def image_index(platforms):
@@ -213,222 +289,6 @@ def sdk_pin(src):
     return revision
 
 
-def substitute(path, old, replacement):
-    content = path.read_text()
-    require(content.count(old) == 1, "Unexpected source placeholder in " + path.name)
-    path.write_text(content.replace(old, replacement))
-
-
-def rendered_file(text, filename):
-    field = "  " + filename + ": "
-    (line,) = (line for line in text.splitlines() if line.startswith(field))
-    return json.loads(line.removeprefix(field)).encode()
-
-
-def descriptor(chart):
-    # Render the public registry template as data. No provider scripts run on the host.
-    with tempfile.TemporaryDirectory() as temp:
-        fixture = Path(temp)
-        shutil.copytree(chart / "files/registry", fixture / "files/registry")
-        for name in ("Chart.yaml", "values.yaml"):
-            shutil.copyfile(chart / name, fixture / name)
-        (fixture / "templates").mkdir()
-        (fixture / "templates/descriptor.yaml").write_text(r"""apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: descriptor
-data:
-  descriptor.json: {{ printf "%s\n" (tpl (.Files.Get "files/registry/descriptor.json.tpl") . | mustFromJson | mustToRawJson) | quote }}
-""")
-        return rendered_file(run("helm", "template", "registry", fixture), "descriptor.json")
-
-
-def prepare_chart(src, out, slug, version, image):
-    name = "connector-" + slug
-    chart = out / "chart"
-    shutil.copytree(src / "charts" / name, chart)
-    definition = chart / "Chart.yaml"
-    values = chart / "values.yaml"
-    url = "https://github.com/prokrust-ai/helm-charts/tree/main/charts/" + name
-    substitute(definition, "version: 1.0.0\n", f"version: {version}\n")
-    substitute(definition, 'appVersion: "1.0.0"\n', f'appVersion: "{version}"\n')
-    with definition.open("a") as f:
-        f.write(f"home: {url}\nsources:\n- {url}\n")
-    for key in ("controllerImage", "runtimeImage"):
-        substitute(values, f'{key}: ""\n', f"{key}: {image}\n")
-    raw = descriptor(chart)
-    doc = json.loads(raw)
-    runtime = [{"role": role, "digest": image.split("@")[1]} for role in ("runtime", "controller")]
-    require(
-        doc["providerId"] == "prokrust.ai/" + slug
-        and doc["release"] == version
-        and doc["runtimeImages"] == runtime,
-        "Descriptor identity mismatch",
-    )
-    (reference,) = (chart / "files/reference").glob("*.json")
-    catalog = json.loads(reference.read_bytes())
-    sdk = catalog.pop("sdk")
-    (kind,) = doc["connectionKinds"]
-    for field in ("apiVersion", "kind"):
-        require(catalog.pop(field) == kind[field], "Status reference identity mismatch")
-    payload = (json.dumps(catalog, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode()
-    require(
-        sdk["repository"] == SDK
-        and sdk["revision"] == sdk_pin(src)
-        and sdk["catalogSha256"] == hashlib.sha256(payload).hexdigest(),
-        "Wrong SDK status reference",
-    )
-    (out / "descriptor.json").write_bytes(raw)
-    for schema in (kind["schema"], *doc["selectorSchemas"]):
-        file = schema["file"]
-        require(
-            file in FILES - {"descriptor.json"} and digest(src / "descriptor" / file) == schema["sha256"],
-            "Wrong schema or digest",
-        )
-        shutil.copyfile(src / "descriptor" / file, out / file)
-    sha = digest(out / "descriptor.json")
-    substitute(values, 'descriptorDigest: ""\n', f"descriptorDigest: {sha}\n")
-    run("helm", "lint", chart, "--strict")
-    registry = run("helm", "template", name, chart, "--show-only", "templates/registry.yaml")
-    require(
-        all(rendered_file(registry, key) == (out / key).read_bytes() for key in FILES),
-        "Packaged chart and descriptor disagree",
-    )
-    registration = json.loads(rendered_file(registry, "registration.json"))
-    require(
-        registration["id"] == doc["providerId"]
-        and registration["release"] == version
-        and registration["descriptor"] == {"file": "descriptor.json", "sha256": sha},
-        "Chart registration mismatch",
-    )
-    return sha
-
-
-def public_api(path):
-    # Only unauthenticated, public endpoints are used to read provider inputs.
-    request = urllib.request.Request(
-        "https://api.github.com/repos/" + ORG + "/" + path,
-        headers={"Accept": "application/vnd.github+json"},
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
-
-
-def verify_provider(slug, source):
-    name = "connector-" + slug
-    full_name = ORG + "/" + name
-    repo = public_api(name)
-    require(
-        repo["id"] == PROVIDERS[slug]
-        and repo["full_name"] == full_name
-        and repo["visibility"] == "public"
-        and repo["default_branch"] == "main",
-        "Unexpected provider identity",
-    )
-    branch = public_api(name + "/branches/main")
-    require(
-        branch["name"] == "main" and branch["protected"] is True and branch["commit"]["sha"] == source,
-        "Use the current protected main commit",
-    )
-    runs = public_api(name + "/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=" + source)
-    run_info = max(runs["workflow_runs"], key=lambda candidate: candidate["run_number"])
-    require(
-        run_info["head_sha"] == source
-        and run_info["event"] == "push"
-        and run_info["head_branch"] == "main"
-        and run_info["name"] == "CI"
-        and run_info["path"] == ".github/workflows/ci.yml"
-        and run_info["head_repository"]["id"] == PROVIDERS[slug]
-        and run_info["status"] == "completed"
-        and run_info["conclusion"] == "success",
-        "Expected successful CI on this provider commit",
-    )
-    jobs = public_api(f"{name}/actions/runs/{run_info['id']}/attempts/{run_info['run_attempt']}/jobs")
-    (check,) = (job for job in jobs["jobs"] if job["name"] == "check")
-    require(
-        check["run_id"] == run_info["id"]
-        and check["run_attempt"] == run_info["run_attempt"]
-        and check["head_sha"] == source
-        and check["status"] == "completed"
-        and check["conclusion"] == "success",
-        "Missing successful provider check",
-    )
-    return branch["commit"]["commit"]["tree"]["sha"]
-
-
-def checkout(slug, source, target):
-    tree = verify_provider(slug, source)
-    repo = f"https://github.com/{ORG}/connector-{slug}"
-    run(
-        "git",
-        "clone",
-        "--quiet",
-        "--no-tags",
-        "--no-checkout",
-        "--single-branch",
-        "--branch",
-        "main",
-        "--depth=1",
-        repo + ".git",
-        target,
-    )
-    require(
-        run("git", "rev-parse", "HEAD", cwd=target) == source
-        and run("git", "rev-parse", "HEAD^{tree}", cwd=target) == tree,
-        "Provider moved during checkout",
-    )
-    entries = run("git", "ls-tree", "-r", "-z", "HEAD", cwd=target).split("\0")
-    require(
-        all(entry.startswith(("100644 blob ", "100755 blob ")) for entry in entries if entry),
-        "Only regular files may enter the build",
-    )
-    run("git", "checkout", "--quiet", "--detach", source, cwd=target)
-    return repo
-
-
-def build(slug, source, version, destination, arch=None, platforms=None):
-    validate(slug, source, version)
-    out = destination.resolve()
-    name = "connector-" + slug
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / name
-        repo = checkout(slug, source, src)
-        sdk = sdk_pin(src)
-        out.mkdir(mode=0o700)
-        labels = {
-            "org.opencontainers.image.source": repo,
-            "org.opencontainers.image.revision": source,
-            "org.opencontainers.image.version": version,
-        }
-        if arch:
-            runtime = build_layout(src, out / "runtime", version, labels, arch)
-            check_binary(out / "runtime", runtime)
-            symbols = build_layout(src, out / "symbols", version, labels, arch, runtime["digest"])
-            receipt = {"digest": runtime["digest"], "size": runtime["size"], "symbolsDigest": symbols["digest"]}
-        else:
-            index = image_index(platforms)
-            image = REGISTRY + name + "@sha256:" + hashlib.sha256(index).hexdigest()
-            receipt = {
-                "schemaVersion": 2,
-                "name": name,
-                "repository": repo,
-                "sourceCommit": source,
-                "version": version,
-                "sdkCommit": sdk,
-                "image": image,
-                "platforms": platforms,
-                "descriptorDigest": prepare_chart(src, out, slug, version, image),
-                "cargoLockSha256": hex_sha(src / "Cargo.lock"),
-                "rustToolchainSha256": hex_sha(src / "rust-toolchain.toml"),
-            }
-            (out / "release.json").write_bytes(compact(receipt) + b"\n")
-        require(not run("git", "status", "--porcelain", cwd=src), "Provider changed during build")
-        require(
-            public_api(name + "/branches/main")["commit"]["sha"] == source, "Provider advanced during build"
-        )
-        return receipt
-
-
 def pack(source, destination):
     """Send only regular files, without runner-specific permissions or owner names."""
     with tarfile.open(destination, "x:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as archive:
@@ -443,23 +303,39 @@ def pack(source, destination):
                 archive.addfile(entry, data)
 
 
+def build(checkout, name, source, version, arch, destination, archive):
+    validate(name, source, version)
+    require(platform.machine() in {"amd64": ("x86_64", "amd64"), "arm64": ("aarch64", "arm64")}[arch],
+            "Use the matching native runner")
+    require(not destination.exists(), "Build output already exists")
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        src = work / "source"
+        snapshot(checkout, source, src)
+        info = inputs(src, name, source, version)
+        targets = bake(info, arch)
+        out = work / "output"
+        out.mkdir()
+        subprocess.run(["docker", "buildx", "bake", "--file", "-", "--provenance=false", "--sbom=false",
+                        "runtime", "symbols"], cwd=work, input=compact(targets), check=True)
+        runtime = finalize_layout(out / "runtime", labels(info), arch)
+        finalize_layout(out / "symbols", targets["target"]["symbols"]["labels"], arch, runtime["digest"])
+        check_binaries(out, name, arch)
+        if archive:
+            pack(out, destination)
+        else:
+            shutil.copytree(out, destination)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("provider", choices=PROVIDERS)
+    parser.add_argument("--arch", required=True, choices=ARCHES)
+    parser.add_argument("--archive", action="store_true")
+    parser.add_argument("--source-dir", required=True, type=Path)
+    parser.add_argument("product", choices=sorted(PRODUCTS))
     parser.add_argument("source")
     parser.add_argument("version")
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--archive", action="store_true", help="Write the candidate as a new .tar.gz file")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--arch", choices=ARCHES, help="Build a native runtime and its symbols")
-    mode.add_argument("--assemble", action="store_true", help="Prepare the chart using AMD64 and ARM64 JSON inputs")
     args = parser.parse_args()
     os.umask(0o022)
-    platforms = {a: json.loads(os.environ[a.upper()]) for a in ARCHES} if args.assemble else None
-    with tempfile.TemporaryDirectory() as tmp:
-        candidate = Path(tmp) / "candidate" if args.archive else args.destination
-        receipt = build(args.provider, args.source, args.version, candidate, args.arch, platforms)
-        if args.archive:
-            pack(candidate, args.destination)
-        if args.arch:
-            print(compact(receipt).decode())
+    build(args.source_dir, args.product, args.source, args.version, args.arch, args.destination, args.archive)

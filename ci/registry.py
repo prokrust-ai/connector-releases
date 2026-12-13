@@ -10,26 +10,27 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-from scripts.build_release import ARCHES, image_index
+from scripts.build_release import (
+    ARCHES, CONFIG, INDEX, LAYER, MANIFEST, PRODUCTS, check_binaries, image_index, labels, require,
+)
 
 HOST = "https://ar.prokrust.io"
-INDEX = "application/vnd.oci.image.index.v1+json"
-MANIFEST = "application/vnd.oci.image.manifest.v1+json"
-CONFIG = "application/vnd.oci.image.config.v1+json"
-LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
 SIGNATURE = "dev.cosignproject.cosign/signature"
 KEY = "ai.prokrust.release.key-id"
 SIMPLE = "application/vnd.dev.cosign.simplesigning.v1+json"
-KEY_ID = "connector-1"
 SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 HEX = re.compile("[a-f0-9]{64}")
 MAX_JSON = 4 << 20
-PROVIDERS = {"connector-" + slug for slug in ("synthetic", "gcs", "s3", "bigquery", "iceberg", "paimon")}
 
 
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
+
+def role(name):
+    require(name in PRODUCTS, "Unknown image repository")
+    return "web-api" if name == "web-api" else "connector"
+
+
+def key_id(name):
+    return role(name) + "-1"
 
 
 def canonical(value):
@@ -72,7 +73,7 @@ def verify(public, message, signature):
         openssl("dgst", "-sha256", "-keyform", "DER", "-verify", key, "-signature", sig, data=message)
 
 
-def public_key():
+def public_key(name):
     directory = Path(__file__).resolve().parent
     root = base64.b64decode((directory / "root.b64").read_text().strip(), validate=True)
     require(digest(SPKI + root) == "sha256:1454d3fd1fed062672df4f8414768a20cc1b0858ab53d78804c25c8a84660e85",
@@ -84,24 +85,27 @@ def public_key():
     trust = decode(body)
     require(trust["schemaVersion"] == 1 and trust["revision"] >= 1 and trust["expires"] > time.time(),
             "Expired or invalid release trust")
-    key, = [k for k in trust["keys"] if k["id"] == KEY_ID]
-    require(key["role"] == "connector", "Connector delegation required")
+    key, = [k for k in trust["keys"] if k["id"] == key_id(name)]
+    require(key["role"] == role(name), "Wrong signing delegation")
     point = base64.b64decode(key["publicKey"], validate=True)
     require(len(point) == 65 and point[0] == 4, "Invalid P-256 delegation")
     return SPKI + point
 
 
 def image_claim(repo, sha):
-    require(repo.split("/")[:-1] == ["ar.prokrust.io", "prokrust"] and repo.split("/")[-1] in PROVIDERS
+    require(repo.split("/")[:-1] == ["ar.prokrust.io", "prokrust"] and repo.split("/")[-1] in PRODUCTS
             and re.fullmatch(r"sha256:[a-f0-9]{64}", sha), "Unexpected image")
     return canonical({"critical": {"identity": {"docker-reference": repo},
                                    "image": {"docker-manifest-digest": sha},
                                    "type": "cosign container image signature"}, "optional": None}) + b"\n"
 
 
-def sign(public, pem, payload):
+def check_key(public, pem):
     derived = openssl("pkey", "-in", "/dev/stdin", "-passin", "pass:", "-pubout", "-outform", "DER", data=pem)
     require(derived == public, "Unexpected private key")
+
+
+def sign(public, pem, payload):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory, "claim")
         path.write_bytes(payload)
@@ -141,15 +145,15 @@ def layout(root, record, arch, symbols):
     config = blob(doc["config"], CONFIG, MAX_JSON)
     image = decode(config.read_bytes())
     require(all(image[k] == v for k, v in platform.items()), f"Expected Linux {arch} image")
-    labels = {"org.opencontainers.image.source": record["repository"],
-              "org.opencontainers.image.revision": record["sourceCommit"],
-              "org.opencontainers.image.version": record["version"]}
+    expected_labels = labels(record)
     if symbols:
-        labels.update({"io.prokrust.artifact.kind": "debug-symbols",
-                       "io.prokrust.runtime.digest": pins["digest"]})
+        expected_labels.update({"io.prokrust.artifact.kind": "debug-symbols",
+                                "io.prokrust.runtime.digest": pins["digest"]})
     else:
-        require(pins["size"] == len(manifest), "Incorrect runtime manifest size")
-    require(all(image["config"]["Labels"].get(k) == v for k, v in labels.items()), "Unbound image labels")
+        exe = "prokrust-web-api" if record["name"] == "web-api" else "connector"
+        require(pins["size"] == len(manifest)
+                and image["config"]["Entrypoint"] == ["/usr/local/bin/" + exe], "Wrong runtime executable")
+    require(all(image["config"]["Labels"].get(k) == v for k, v in expected_labels.items()), "Unbound image labels")
     blobs[doc["config"]["digest"]] = config
     for layer in doc["layers"]:
         blobs[layer["digest"]] = blob(layer, LAYER, 768 << 20)
@@ -167,6 +171,7 @@ def layouts(root, record):
     for arch in ARCHES:
         manifests[arch], runtime_blobs = layout(root, record, arch, False)
         symbols[arch], debug_blobs = layout(root, record, arch, True)
+        check_binaries(root / arch, record["name"], arch)
         blobs.update(runtime_blobs)
         blobs.update(debug_blobs)
     return index, manifests, symbols, blobs
@@ -193,14 +198,14 @@ def call(url, method="GET", headers=None, data=None, accept=(200,)):
 
 
 class Registry:
-    def __init__(self, name, auth, dry_run):
-        require(name in PROVIDERS, "Unexpected registry repository")
-        self.write = not dry_run
-        self.path = "prokrust/" + name
+    def __init__(self, name, auth, *, charts=False, readonly=False):
+        self.name = name
+        require(name in PRODUCTS, "Unexpected registry repository")
+        self.path = ("charts/" if charts else "prokrust/") + name
         self.repo = HOST[8:] + "/" + self.path
         self.base = HOST + "/v2/" + self.path
         basic = b64((auth["username"] + ":" + auth["password"]).encode())
-        scope = "repository:" + self.path + ":pull,push"
+        scope = "repository:" + self.path + (":pull" if readonly else ":pull,push")
         query = parse.urlencode({"service": "harbor-registry", "scope": scope})
         _, body, _ = call(HOST + "/service/token?" + query, headers={"Authorization": "Basic " + basic})
         info = decode(body)
@@ -219,7 +224,7 @@ class Registry:
         return raw
 
     def put_blob(self, sha, src):
-        require(self.write and re.fullmatch("sha256:[a-f0-9]{64}", sha), "Invalid upload")
+        require(re.fullmatch("sha256:[a-f0-9]{64}", sha), "Invalid upload")
         status, _, _ = call(self.base + "/blobs/" + sha, "HEAD", self.headers, accept=(200, 404))
         if status == 200:
             return
@@ -234,42 +239,57 @@ class Registry:
              {**self.headers, "Content-Type": "application/octet-stream"}, data, (201,))
 
     def put(self, ref, data, media):
-        require(self.write, "Upload in dry run")
         old = self.get(ref)
         if old is None:
             call(self.base + "/manifests/" + ref, "PUT", {**self.headers, "Content-Type": media}, data, (201,))
             old = self.get(ref)
         require(old == data, "Immutable manifest conflict")
 
-    def signature(self, sha, public, pem):
+    def signature(self, sha, public, pem=None):
         payload = image_claim(self.repo, sha)
         tag = sha.replace(":", "-") + ".sig"
         signed = self.get(tag)
         if signed is None:
+            require(pem, "Missing published signature")
             signature = sign(public, pem, payload)
-            if not self.write:
-                return
             self.put_blob(digest(b"{}"), b"{}")
             self.put_blob(digest(payload), payload)
             doc = {"schemaVersion": 2, "mediaType": MANIFEST,
                    "config": {"mediaType": CONFIG, "size": 2, "digest": digest(b"{}")},
                    "layers": [{"mediaType": SIMPLE, "size": len(payload), "digest": digest(payload),
-                               "annotations": {KEY: KEY_ID, SIGNATURE: b64(signature)}}]}
+                               "annotations": {KEY: key_id(self.name), SIGNATURE: b64(signature)}}]}
             self.put(tag, canonical(doc) + b"\n", MANIFEST)
             signed = self.get(tag)
         doc = decode(signed)
         layer, = doc["layers"]
         require(doc["schemaVersion"] == 2 and doc["mediaType"] == MANIFEST and layer["mediaType"] == SIMPLE
                 and layer["size"] == len(payload) and layer["digest"] == digest(payload)
-                and self.get(layer["digest"], blob=True) == payload and layer["annotations"][KEY] == KEY_ID,
+                and self.get(layer["digest"], blob=True) == payload and layer["annotations"][KEY] == key_id(self.name),
                 "Signature readback mismatch")
         verify(public, payload, base64.b64decode(layer["annotations"][SIGNATURE], validate=True))
 
+    def verify_images(self, record):
+        """Check the published tag, content and all five signatures before releasing Helm."""
+        public = public_key(self.name)
+        version = record["version"]
+        index = image_index(record["platforms"])
+        require(record["image"] == self.repo + "@" + digest(index)
+                and self.get(version) == index, "Published image index mismatch")
+        self.signature(digest(index), public)
+        for arch, pins in record["platforms"].items():
+            manifest = self.get(pins["digest"])
+            debug = self.get(f"{version}-{arch}-symbols")
+            require(manifest and len(manifest) == pins["size"] and digest(manifest) == pins["digest"]
+                    and debug and digest(debug) == pins["symbolsDigest"], "Published artifact mismatch")
+            self.signature(pins["digest"], public)
+            self.signature(pins["symbolsDigest"], public)
+
     def publish(self, record, images, pem):
-        public = public_key()
+        public = public_key(self.name)
+        check_key(public, pem)
         index, manifests, symbols, blobs = images
         version = record["version"]
-        require(record["image"] == self.repo + "@" + digest(index)
+        require(record["name"] == self.name and record["image"] == self.repo + "@" + digest(index)
                 and index == image_index(record["platforms"]), "Release mismatch")
         tags = {version: index}
         for arch in ARCHES:
@@ -279,14 +299,12 @@ class Registry:
             tags[f"{version}-{arch}-symbols"] = symbols[arch]
         for ref, data in tags.items():
             require(self.get(ref) in (None, data), "Version already bound to a different digest")
-        if self.write:
-            for sha, path in blobs.items():
-                self.put_blob(sha, path)
-            for arch in ARCHES:
-                self.put(f"{version}-{arch}-symbols", symbols[arch], MANIFEST)
-                self.put(digest(manifests[arch]), manifests[arch], MANIFEST)
+        for sha, path in blobs.items():
+            self.put_blob(sha, path)
         for arch in ARCHES:
+            self.put(f"{version}-{arch}-symbols", symbols[arch], MANIFEST)
+            self.put(digest(manifests[arch]), manifests[arch], MANIFEST)
             self.signature(digest(manifests[arch]), public, pem)
-        if self.write:
-            self.put(version, index, INDEX)
+            self.signature(digest(symbols[arch]), public, pem)
+        self.put(version, index, INDEX)
         self.signature(digest(index), public, pem)
