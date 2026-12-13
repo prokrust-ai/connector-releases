@@ -116,8 +116,15 @@ def publish_chart(src, info, download, output, temp):
                     "Provider assets differ from the released image")
     auth = credential(os.environ.get("IMAGE_AUTH_FILE", os.environ["HARBOR_AUTH_FILE"]))
     registry.Registry(info["name"], auth, readonly=True).verify_images(record)
-    archive = chart.package(src, record, expected, temp)
-    result = chart.publish(archive, record, registry.digest(raw)[7:], credential(os.environ["HARBOR_AUTH_FILE"]))
+    # Validate both packages before publishing either. Installable CRDs go first.
+    runtime = chart.package(src, record, expected, temp)
+    publisher = credential(os.environ["HARBOR_AUTH_FILE"])
+    receipt_sha = registry.digest(raw)[7:]
+    if info["name"] in build.PROVIDERS:
+        crds = chart.package(src, record, expected, temp, crds=True)
+        result = chart.publish(crds, record, receipt_sha, publisher, crds=True)
+        (output / "crds.json").write_bytes(registry.canonical(result) + b"\n")
+    result = chart.publish(runtime, record, receipt_sha, publisher)
     (output / "chart.json").write_bytes(registry.canonical(result) + b"\n")
 
 

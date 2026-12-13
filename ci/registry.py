@@ -11,7 +11,7 @@ import time
 from urllib import error, parse, request
 
 from scripts.build_release import (
-    ARCHES, CONFIG, INDEX, LAYER, MANIFEST, PRODUCTS, check_binaries, image_index, labels, require,
+    ARCHES, CONFIG, INDEX, LAYER, MANIFEST, PRODUCTS, PROVIDERS, check_binaries, image_index, labels, require,
 )
 
 HOST = "https://ar.prokrust.io"
@@ -21,7 +21,7 @@ SIMPLE = "application/vnd.dev.cosign.simplesigning.v1+json"
 SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 HEX = re.compile("[a-f0-9]{64}")
 MAX_JSON = 4 << 20
-
+CRD_CHARTS = {name: f"prokrust-{name.removeprefix('connector-')}-crds" for name in PROVIDERS}
 
 
 def role(name):
@@ -200,7 +200,7 @@ def call(url, method="GET", headers=None, data=None, accept=(200,)):
 class Registry:
     def __init__(self, name, auth, *, charts=False, readonly=False):
         self.name = name
-        require(name in PRODUCTS, "Unexpected registry repository")
+        require(name in PRODUCTS or (charts and name in CRD_CHARTS.values()), "Unexpected registry repository")
         self.path = ("charts/" if charts else "prokrust/") + name
         self.repo = HOST[8:] + "/" + self.path
         self.base = HOST + "/v2/" + self.path
