@@ -283,9 +283,13 @@ def sdk_pin(src):
     require(dep["git"] == SDK and SHA.fullmatch(revision), "Expected pinned public SDK")
     source = f"git+{SDK}?rev={revision}#{revision}"
     packages = tomllib.loads((src / "Cargo.lock").read_text())["package"]
-    for crate in ("prokrust-connector-sdk", "prokrust-connector-proto"):
-        (package,) = (p for p in packages if p["name"] == crate)
-        require(package["source"] == source, "SDK and protocol must use the same Git revision")
+    (sdk,) = (p for p in packages if p["name"] == "prokrust-connector-sdk")
+    (proto,) = (p for p in packages if p["name"] == "prokrust-connector-proto")
+    require(sdk["source"] == source, "SDK lock does not match its revision")
+    # Before SDK 0.4.1 the protocol crate was part of the SDK checkout.
+    protocol = re.escape(f"git+https://github.com/{ORG}/connector-proto?rev=")
+    require(proto["source"] == source or re.fullmatch(protocol + r"([0-9a-f]{40})#\1", proto["source"]),
+            "Expected the SDK's bundled protocol or a pinned public connector-proto")
     return revision
 
 
