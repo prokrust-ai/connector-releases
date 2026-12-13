@@ -3,6 +3,7 @@
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -14,7 +15,20 @@ from ci import chart
 from ci.registry import canonical, digest
 
 
+RELEASE_REF = "prokrust-ai/connector-releases/.github/workflows/publish.yml@refs/tags/v1.0.4"
+
+
 class Charts(unittest.TestCase):
+    def test_signer_follows_only_the_tagged_release_workflow(self):
+        for tag in ("v1.0.4", "v2.14.10"):
+            ref = RELEASE_REF.replace("v1.0.4", tag)
+            with patch.dict(os.environ, WORKFLOW_REF=ref):
+                self.assertEqual(chart.signer_identity(), "https://github.com/" + ref)
+        for ref in (RELEASE_REF.replace("prokrust-ai", "other"), RELEASE_REF.replace("publish", "promote"),
+                    RELEASE_REF.replace("tags", "heads"), RELEASE_REF + "/extra", RELEASE_REF.replace("v1.0.4", "v1")):
+            with patch.dict(os.environ, WORKFLOW_REF=ref), self.assertRaises(ValueError):
+                chart.signer_identity()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -97,6 +111,7 @@ class Charts(unittest.TestCase):
 
     @patch.object(chart.registry, "Registry")
     @patch.object(chart.subprocess, "run")
+    @patch.dict(os.environ, WORKFLOW_REF=RELEASE_REF)
     def test_retry_reuses_chart_and_existing_signature(self, command, reg):
         stored = {digest(self.config): self.config, digest(self.archive.read_bytes()): self.archive.read_bytes()}
         reg.return_value.get.side_effect = lambda ref, **kw: stored.get(ref)
@@ -108,7 +123,7 @@ class Charts(unittest.TestCase):
             elif args[:2] == ["cosign", "sign"]:
                 signed = True
             elif args[:2] == ["cosign", "verify"]:
-                self.assertIn(chart.SIGNER, args)
+                self.assertEqual(args[args.index("--certificate-identity") + 1], "https://github.com/" + RELEASE_REF)
                 self.assertIn("prokrust-ai/web-api", args)
                 self.assertIn("refs/tags/v0.39.0-rc.1", args)
                 self.assertIn("receiptSha256="+"e"*64, args)
