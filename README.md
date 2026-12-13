@@ -20,8 +20,10 @@ with SVU 3.4.4 on PATH.
 The release App pushes an annotated tag to the selected source commit.
 Only the tag fires the publishing workflow. Connectors and Web API build
 and sign Linux AMD64 and ARM64 images, then publish a GitHub Release and
-a signed Helm chart with the same version. The SDK publishes a GitHub
-Release only. See [BUILD.md](BUILD.md) for cache, verification and retry details.
+signed Helm charts at the same version. Connectors publish a separate
+`prokrust-<provider>-crds` chart before the `connector-<provider>` runtime
+chart. The Web API publishes its runtime chart only. The SDK publishes a
+GitHub Release only. See [BUILD.md](BUILD.md) for cache, verification and retry details.
 
 ## Protocol tags
 

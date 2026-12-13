@@ -32,6 +32,10 @@ jobs:
           persist-credentials: false
       - run: bash scripts/install-svu.sh
         if: steps.changes.outputs.release == 'true'
+      - uses: azure/setup-helm@v5.1.0
+        if: steps.changes.outputs.release == 'true'
+        with:
+          version: v3.19.0
       - name: Test the build and release contracts without credentials
         if: steps.changes.outputs.release == 'true'
         run: python3 -B -m unittest discover -s tests -v

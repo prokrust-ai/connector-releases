@@ -56,13 +56,22 @@ sets `version` and `appVersion`, lints and renders the package. It normalizes
 archive timestamps so the same release can be retried. It pushes directly
 to `oci://ar.prokrust.io/charts`, signs the immutable digest with Cosign and
 verifies the workflow identity, product, tag and receipt annotations.
-`chart.json` records the OCI digest and archive SHA-256. Retry a failed
-chart job with the same GitHub Release assets. A content conflict stops
+
+Each connector also packages `charts/prokrust-<provider>-crds` from the same
+tag. Its chart metadata records the public provider repository, version and
+source commit. The rendered CRD must match the signed release's connection
+type and served version. Both packages pass validation before the job
+publishes the CRD chart, then the runtime chart. Both signatures bind the
+provider tag, source commit, image index and release receipt.
+
+The chart artifact contains `chart.json` for the runtime and, for connectors,
+`crds.json` for the CRD chart. Each records the OCI digest and archive SHA-256.
+Retry a failed chart job with the same GitHub Release assets. A content conflict stops
 publication and requires a new version.
 
 ## Offline tests
 
-Use Python 3.12 or later, Git and OpenSSL.
+Use Python 3.12 or later, Git, OpenSSL, Helm 3.19.0 and SVU 3.4.4.
 
 ```sh
 python3 -B -m unittest discover -s tests -v

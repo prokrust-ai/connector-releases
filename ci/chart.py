@@ -64,34 +64,54 @@ def descriptor(src, record, output):
     return registry.digest(data)
 
 
-def prepare(src, record):
-    name, version = record["name"], record["version"]
+def chart_name(record, crds):
+    product = record["name"]
+    require(not crds or product in PROVIDERS, "Only connectors have a CRD chart")
+    return registry.CRD_CHARTS[product] if crds else product
+
+
+def provenance(record):
+    return {"org.opencontainers.image.source": record["repository"],
+            "org.opencontainers.image.revision": record["sourceCommit"],
+            "org.opencontainers.image.version": record["version"]}
+
+
+def prepare(src, record, *, crds=False):
+    name, version = chart_name(record, crds), record["version"]
     root = src / "charts" / name
     definition = root / "Chart.yaml"
     values = root / "values.yaml"
     meta = definition.read_text()
-    require(f"name: {name}\n" in meta and "dependencies:" not in meta, "Unexpected product chart")
+    require(meta.splitlines().count(f"name: {name}") == 1 and "dependencies:" not in meta, "Unexpected product chart")
     for key, value in [("version", version), ("appVersion", f'"{version}"')]:
         meta, count = re.subn(rf"(?m)^{key}: .+$", f"{key}: {value}", meta)
         require(count == 1, "Missing or repeated chart version")
     url = record["repository"]
+    if record["name"] in PROVIDERS:
+        meta += f"home: {url}\nsources:\n- {url}\n"
+    else:
+        meta = meta.replace(url + "/tree/main/charts/web-api", url)
+    require(meta.count(f"home: {url}\n") == 1 and meta.count(f"sources:\n- {url}\n") == 1,
+            "Unexpected chart repository")
+    if crds:
+        require("annotations:" not in meta, "Unexpected CRD chart annotations")
+        meta += "annotations:\n" + "".join(f'  {key}: "{value}"\n' for key, value in provenance(record).items())
+        definition.write_text(meta)
+        return root
+
     settings = values.read_text()
     if name in PROVIDERS:
-        meta += f"home: {url}\nsources:\n- {url}\n"
         for key, value in [("controllerImage", record["image"]), ("runtimeImage", record["image"]),
                            ("descriptorDigest", record["descriptorDigest"])]:
             placeholder = f'{key}: ""\n'
             require(settings.count(placeholder) == 1, "Unexpected connector chart values")
             settings = settings.replace(placeholder, f"{key}: {value}\n")
     else:
-        meta = meta.replace(url + "/tree/main/charts/web-api", url)
         repository, digest = record["image"].split("@")
         placeholder = "    digest: sha256:" + "0" * 64
         require(settings.count(placeholder) == 1 and f"    repository: {repository}\n" in settings,
                 "Unexpected Web API chart values")
         settings = settings.replace(placeholder, "    digest: " + digest)
-    require(meta.count(f"home: {url}\n") == 1 and meta.count(f"sources:\n- {url}\n") == 1,
-            "Unexpected chart repository")
     definition.write_text(meta)
     values.write_text(settings)
     return root
@@ -111,9 +131,30 @@ def normalize(package):
     output.replace(package)
 
 
-def package(src, record, assets, temp):
-    chart = prepare(src, record)
-    name = record["name"]
+def check_crd(helm, rendered, assets, temp):
+    # Decode the packaged resource with Helm's YAML parser, without a new signer dependency.
+    require(rendered.startswith("---\n") and "\n---" not in rendered, "Expected one connector CRD")
+    reader = temp / "reader"
+    (reader / "templates").mkdir(parents=True)
+    (reader / "Chart.yaml").write_text("apiVersion: v2\nname: reader\nversion: 1.0.0\n")
+    (reader / "manifest.yaml").write_text(rendered)
+    (reader / "templates/resource.yaml").write_text('{{ .Files.Get "manifest.yaml" | fromYaml | toJson }}')
+    resource = json.loads(helm("template", "reader", reader).splitlines()[-1])
+    require(resource.get("kind") == "CustomResourceDefinition"
+            and resource.get("apiVersion") == "apiextensions.k8s.io/v1", "Expected a connector CRD")
+    expected, = registry.decode((assets / "descriptor.json").read_bytes())["connectionKinds"]
+    spec = resource["spec"]
+    group, version = expected["apiVersion"].split("/")
+    require(resource["metadata"]["name"] == expected["plural"] + "." + group
+            and spec["group"] == group and spec["scope"] == expected["scope"]
+            and spec["names"]["kind"] == expected["kind"] and spec["names"]["plural"] == expected["plural"]
+            and [v["name"] for v in spec["versions"] if v["served"] is True] == [version],
+            "CRD differs from the released connector descriptor")
+
+
+def package(src, record, assets, temp, *, crds=False):
+    chart = prepare(src, record, crds=crds)
+    name = chart.name
     flags = ["--set", "webApi.enabled=true"] if name == "web-api" else []
 
     def helm(*args):
@@ -124,6 +165,10 @@ def package(src, record, assets, temp):
     helm("package", chart, "--destination", temp)
     archive = temp / f"{name}-{record['version']}.tgz"
     normalize(archive)
+    if crds:
+        check_crd(helm, helm("template", name, archive, "--include-crds"), assets, temp)
+        return archive
+
     rendered = helm("template", name, archive, *flags)
     images = [line.strip().removeprefix("image: ").strip('"') for line in rendered.splitlines()
               if line.strip().startswith("image: ")]
@@ -158,14 +203,16 @@ def stored(target, record, archive):
     config = doc["config"]
     require(config["mediaType"] == "application/vnd.cncf.helm.config.v1+json", "Unexpected chart configuration")
     info = registry.decode(target.get(config["digest"], blob=True))
-    require(info["name"] == record["name"] and info["version"] == version and info["appVersion"] == version
+    require(info["name"] == target.name and info["version"] == version and info["appVersion"] == version
             and info["sources"] == [record["repository"]] and info["home"] == record["repository"]
             and not info.get("dependencies"), "Published chart identity mismatch")
+    if target.name in registry.CRD_CHARTS.values():
+        require(info.get("annotations") == provenance(record), "Published CRD provenance mismatch")
     return registry.digest(raw)
 
 
-def publish(archive, record, receipt_sha, auth):
-    name, version = record["name"], record["version"]
+def publish(archive, record, receipt_sha, auth, *, crds=False):
+    name, version = chart_name(record, crds), record["version"]
     signer = signer_identity()
     target = registry.Registry(name, auth, charts=True)
     with tempfile.TemporaryDirectory() as directory:
@@ -183,7 +230,7 @@ def publish(archive, record, receipt_sha, auth):
                   "receiptSha256": receipt_sha, "imageDigest": record["image"].split("@")[1], "version": version}
         annotations = [item for key, value in claims.items() for item in ("-a", f"{key}={value}")]
         verify = ["cosign", "verify", "--certificate-identity", signer, "--certificate-oidc-issuer", ISSUER,
-                  "--certificate-github-workflow-repository", f"{ORG}/{name}",
+                  "--certificate-github-workflow-repository", f"{ORG}/{record['name']}",
                   "--certificate-github-workflow-ref", "refs/tags/v" + version,
                   "--certificate-github-workflow-sha", record["sourceCommit"], *annotations, reference]
         if subprocess.run(verify, env=env, capture_output=True).returncode:

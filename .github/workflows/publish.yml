@@ -270,7 +270,7 @@ jobs:
           secrets: |-
             chart:prokrust-ci/ci-${{ env.PRODUCT }}-chart-publisher
             reader:prokrust-ci/ci-harbor-reader
-      - name: Package the tagged chart at the image version, publish, sign and verify
+      - name: Package, publish, sign and verify the charts at the image version
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           WORKFLOW_COMMIT: ${{ job.workflow_sha }}
@@ -287,10 +287,10 @@ jobs:
           unset AUTH READER
           python3 -I -B tooling/ci/publish.py chart "$PRODUCT" "$GITHUB_SHA" "$VERSION" \
             source "$RUNNER_TEMP/receipt" "$RUNNER_TEMP/result"
-          cat "$RUNNER_TEMP/result/chart.json" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/result/"*.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: chart-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/result/chart.json
+          path: ${{ runner.temp }}/result/*.json
           if-no-files-found: error
           retention-days: 90
