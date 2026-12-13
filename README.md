@@ -13,6 +13,9 @@ the original main PR, the promotion PR and the previous channel tip.
 It selects the merge’s second parent even if main advances. SVU 3.4.4 assigns
 the version. An explicit `release-bump: patch`, `minor` or `major` line in
 the merge message advances the last numeric version. A retry reuses the tag.
+Promotion needs existing version history. For a stable SDK release, commit
+the matching Cargo version on main before promotion. Run the tests locally
+with SVU 3.4.4 on PATH.
 
 The release App pushes an annotated tag to the selected source commit.
 Only the tag fires the publishing workflow. Connectors and Web API build

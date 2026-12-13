@@ -324,10 +324,11 @@ def build(checkout, name, source, version, arch, destination, archive):
                         "runtime", "symbols"], cwd=work, input=compact(targets), check=True)
         runtime = finalize_layout(out / "runtime", labels(info), arch)
         finalize_layout(out / "symbols", targets["target"]["symbols"]["labels"], arch, runtime["digest"])
-        check_binaries(out, name, arch)
         if archive:
+            # The publisher validates both binary pairs after extracting the archives.
             pack(out, destination)
         else:
+            check_binaries(out, name, arch)
             shutil.copytree(out, destination)
 
 

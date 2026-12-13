@@ -30,6 +30,8 @@ jobs:
         if: steps.changes.outputs.release == 'true'
         with:
           persist-credentials: false
+      - run: bash scripts/install-svu.sh
+        if: steps.changes.outputs.release == 'true'
       - name: Test the build and release contracts without credentials
         if: steps.changes.outputs.release == 'true'
         run: python3 -B -m unittest discover -s tests -v

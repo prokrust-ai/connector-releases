@@ -8,13 +8,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.build_release import PRODUCTS, SHA, VERSION, require, run
 
 CHANNELS = {"pre-release", "release"}
-# The first public RC continues the existing lineage, without copying old history.
-BASELINES = {"web-api": "v0.37.0-rc.2", "connector-sdk": "v0.4.0-rc.2"}
 
 
 def git(*args):
@@ -55,32 +54,29 @@ def version_key(tag):
     return (*map(int, base.split(".")), not rc, int(rc or 0))
 
 
-def allocate(product, source, channel, bump):
+def allocate(source, channel, bump):
     stable = channel == "release"
     tags = sorted(git("tag", "--list", "v*").splitlines(), key=version_key)
     for tag in reversed(tags):
         if ("-rc." not in tag) == stable and git("rev-parse", tag + "^{commit}") == source:
             return tag, False
-    if tags:
-        previous = tags[-1]
-        ancestor(previous + "^{commit}", source)
-    else:
-        require(product in BASELINES and not stable, "Bootstrap with a prerelease")
-        previous = BASELINES[product]
-        git("tag", previous, source)  # Local SVU baseline only. Push just the new tag.
-    git("switch", "--detach", source)
-    command = ["svu", "next" if stable else "prerelease", "--tag.mode", "all", "--tag.pattern", "v[0-9]*"]
-    if not stable:
-        command.extend(["--prerelease", "rc"])
-    version = run(*command)
-    if version.endswith("-rc.0"):
-        version = version[:-1] + "1"
+    require(tags, "Missing release history")
+    previous = tags[-1]
+    ancestor(previous + "^{commit}", source)
     if bump:
         index = ["major", "minor", "patch"].index(bump)
         numbers = list(version_key(previous)[:3])
         numbers[index] += 1
         numbers[index + 1:] = [0] * (2 - index)
         version = "v" + ".".join(map(str, numbers)) + ("" if stable else "-rc.1")
+    else:
+        git("switch", "--detach", source)
+        command = ["svu", "next" if stable else "prerelease", "--tag.mode", "all", "--tag.pattern", "v[0-9]*"]
+        if not stable:
+            command.extend(["--prerelease", "rc"])
+        version = run(*command)
+        if version.endswith("-rc.0"):
+            version = version[:-1] + "1"
     if stable and version == previous and "-rc." not in previous:
         return version, False
     require(("-rc." not in version) == stable and version_key(version) > version_key(previous),
@@ -104,9 +100,12 @@ def main():
         source, pr = promotion(sha, channel, event["before"])
         bumps = re.findall(r"(?im)^release-bump:[ \t]*(\S+)[ \t]*\r?$", git("show", "-s", "--format=%B", sha))
         require(len(bumps) <= 1, "Ambiguous version override")
-        tag, create = allocate(product, source, channel, bumps[0] if bumps else None)
+        tag, create = allocate(source, channel, bumps[0] if bumps else None)
         print(f"PR #{pr['number']} selects {source} for {tag}, create={create}")
         if create:
+            if product == "connector-sdk" and channel == "release":
+                package = tomllib.loads(git("show", source + ":Cargo.toml"))["package"]
+                require(package["version"] == tag[1:], "SDK manifest differs from the stable tag")
             git("-c", "user.name=Prokrust release tags", "-c", "user.email=release-tags@users.noreply.github.com",
                 "tag", "-a", tag, source, "-m", f"Promoted {channel} {sha}")
             with open(env["GITHUB_OUTPUT"], "a") as output:

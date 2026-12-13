@@ -28,6 +28,10 @@ output layouts carry
 the source, version and original tagged dependency and toolchain hashes.
 The symbol manifest also identifies its runtime manifest.
 
+The publisher checks executables and symbols after unpacking the archives.
+For local binary verification, omit `--archive` and pass a directory path
+such as `"$OUT/$ARCH"` for the extracted layout.
+
 Local checks need no registry login. The protected build may import
 newline-separated Harbor references from `CACHE_FROM` and export a
 `mode=max` cache to `CACHE_TO`. Use the shared read-only dependency cache
