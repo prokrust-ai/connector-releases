@@ -19,6 +19,13 @@ and sign Linux AMD64 and ARM64 images, then publish a GitHub Release and
 a signed Helm chart with the same version. The SDK publishes a GitHub
 Release only. See [BUILD.md](BUILD.md) for cache, verification and retry details.
 
+## Protocol tags
+
+The schema repositories call [buf.yml](.github/workflows/buf.yml) for
+protected version tags. It compares the tagged files with a pinned public
+Buf commit before granting the label. Each module uses its own publisher.
+Replaying an existing tag verifies the label without moving it.
+
 ## Trust
 
 The calling repo grants the tag job read access and OIDC. Its short-lived

@@ -1,0 +1,89 @@
+name: Publish Buf label
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  label:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.event.created && !github.event.deleted && !github.event.forced
+    environment: schema
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Buf 1.76.0
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Linux-x86_64 -o buf
+          echo 'a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8  buf' | sha256sum --check
+          chmod +x buf
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Match tag sources to the exact Buf commit
+        id: schema
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          case "$GITHUB_REPOSITORY" in
+            prokrust-ai/connector-proto)
+              module=connector
+              commit=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["metadata"]["buf"]["commit"])')
+              version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+              test "$GITHUB_REF_NAME" = "v$version"
+              ;;
+            prokrust-ai/control-proto)
+              module=control
+              commit=$(cat buf.commit)
+              ;;
+            *) exit 1 ;;
+          esac
+          [[ $commit =~ ^[a-f0-9]{32}$ && $GITHUB_REF_NAME =~ ^v[0-9][a-zA-Z0-9.-]*$ ]]
+          remote="buf.build/prokrust/$module"
+          buf export "$remote:$commit" --output "$RUNNER_TEMP/schema"
+          diff -ru --no-dereference proto "$RUNNER_TEMP/schema"
+          echo "module=$module" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          # A retry may confirm an existing label but must never move one.
+          page=
+          while true; do
+            labels=$(buf registry module label list "$remote" --archive-status all --page-size 250 --page-token "$page" --format json)
+            if jq -e --arg tag "$GITHUB_REF_NAME" 'any(.labels[]?; .name == $tag)' <<< "$labels" >/dev/null; then
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            page=$(jq -r '.next_page // empty' <<< "$labels")
+            [[ -n $page ]] || break
+          done
+      - uses: google-github-actions/auth@v3.0.0
+        if: steps.schema.outputs.exists != 'true'
+        with:
+          project_id: prokrust-ci
+          workload_identity_provider: ${{ vars.FEDERATION_PROVIDER }}
+      - uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        id: credentials
+        if: steps.schema.outputs.exists != 'true'
+        with:
+          secrets: |-
+            token:prokrust-ci/ci-buf-${{ steps.schema.outputs.module }}-label
+      - name: Label the matching commit
+        if: steps.schema.outputs.exists != 'true'
+        env:
+          BUF_TOKEN: ${{ steps.credentials.outputs.token }}
+          MODULE: ${{ steps.schema.outputs.module }}
+          COMMIT: ${{ steps.schema.outputs.commit }}
+        run: buf registry module commit add-label "buf.build/prokrust/$MODULE:$COMMIT" --label "$GITHUB_REF_NAME"
+      - name: Verify anonymous resolution
+        env:
+          MODULE: ${{ steps.schema.outputs.module }}
+          COMMIT: ${{ steps.schema.outputs.commit }}
+        run: |
+          set -euo pipefail
+          buf registry module label info "buf.build/prokrust/$MODULE:$GITHUB_REF_NAME" --format json |
+            jq -e --arg commit "$COMMIT" '.commit == $commit and .archive_time == null'

@@ -18,6 +18,30 @@ import build_release as build
 
 
 class Selection(unittest.TestCase):
+    def test_protocol_sources(self):
+        rev, pin = "a" * 40, "b" * 40
+        sdk = f"git+{build.SDK}?rev={rev}#{rev}"
+        proto = f"git+https://github.com/prokrust-ai/connector-proto?rev={pin}#{pin}"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "Cargo.toml").write_text(
+                f'[dependencies.prokrust-connector-sdk]\ngit="{build.SDK}"\nrev="{rev}"\n')
+
+            def check(sdk_source, proto_source):
+                (src / "Cargo.lock").write_text(
+                    f'[[package]]\nname="prokrust-connector-sdk"\nsource="{sdk_source}"\n'
+                    f'[[package]]\nname="prokrust-connector-proto"\nsource="{proto_source}"\n')
+                return build.sdk_pin(src)
+
+            for valid in (sdk, proto):
+                self.assertEqual(check(sdk, valid), rev)
+            for bad in (sdk.replace(rev, pin), proto.replace(pin, "main", 1),
+                        proto.replace("prokrust-ai", "other"), proto.replace("#" + pin, "#" + rev)):
+                with self.assertRaises(ValueError):
+                    check(sdk, bad)
+            with self.assertRaises(ValueError):
+                check(proto, sdk)
+
     def test_inputs(self):
         for provider in build.PROVIDERS:
             for version in ("1.0.0", "12.3.10-rc.11"):
