@@ -16,7 +16,14 @@ from scripts.build_release import FILES, ORG, PROVIDERS, SDK, hex_sha, require
 
 HOST = "ar.prokrust.io"
 ISSUER = "https://token.actions.githubusercontent.com"
-SIGNER = f"https://github.com/{ORG}/connector-releases/.github/workflows/publish.yml@refs/tags/v1.0.2"
+WORKFLOW = f"{ORG}/connector-releases/.github/workflows/publish.yml@refs/tags/"
+
+
+def signer_identity():
+    ref = os.environ["WORKFLOW_REF"]
+    require(ref.startswith(WORKFLOW) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", ref[len(WORKFLOW):]),
+            "Expected the tagged release workflow")
+    return "https://github.com/" + ref
 
 
 def descriptor(src, record, output):
@@ -159,6 +166,7 @@ def stored(target, record, archive):
 
 def publish(archive, record, receipt_sha, auth):
     name, version = record["name"], record["version"]
+    signer = signer_identity()
     target = registry.Registry(name, auth, charts=True)
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory, "config.json")
@@ -174,7 +182,7 @@ def publish(archive, record, receipt_sha, auth):
         claims = {"sourceCommit": record["sourceCommit"], "workflowCommit": record["workflowCommit"],
                   "receiptSha256": receipt_sha, "imageDigest": record["image"].split("@")[1], "version": version}
         annotations = [item for key, value in claims.items() for item in ("-a", f"{key}={value}")]
-        verify = ["cosign", "verify", "--certificate-identity", SIGNER, "--certificate-oidc-issuer", ISSUER,
+        verify = ["cosign", "verify", "--certificate-identity", signer, "--certificate-oidc-issuer", ISSUER,
                   "--certificate-github-workflow-repository", f"{ORG}/{name}",
                   "--certificate-github-workflow-ref", "refs/tags/v" + version,
                   "--certificate-github-workflow-sha", record["sourceCommit"], *annotations, reference]

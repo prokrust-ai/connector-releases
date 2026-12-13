@@ -274,6 +274,7 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           WORKFLOW_COMMIT: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
           AUTH: ${{ steps.credentials.outputs.chart }}
           READER: ${{ steps.credentials.outputs.reader }}
         run: |
